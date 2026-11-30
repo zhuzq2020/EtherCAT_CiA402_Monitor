@@ -8,6 +8,7 @@ namespace robot_maint {
 namespace {
 constexpr std::uint16_t kConfig = 0x0500, kStatus = 0x0502;
 constexpr std::uint16_t kAddress = 0x0504, kData = 0x0508;
+constexpr unsigned kWriteCycleUs = 10000; // 2x the 24Cxx tWC maximum (5 ms)
 std::uint16_t u16(const std::uint8_t* data) {
     return static_cast<std::uint16_t>(data[0] | (std::uint16_t(data[1]) << 8));
 }
@@ -180,6 +181,12 @@ bool EepromAccess::issue_write(std::uint16_t offset, std::uint16_t value,
     io_.pause_us(400);
     if (!wait_ready(status, detail)) return false;
     if (log_) *log_ << "[EEPROM] 写命令完成: " << status_text(status) << "; WKC=1\n";
+    // ESC BUSY only covers the I2C transfer. The serial EEPROM then runs its
+    // internal write cycle (tWC, 24Cxx: max 5 ms) and NACKs every access until
+    // it finishes. Some ESCs (e.g. Tongchuan) hide this, but the Fairino ART
+    // joint ESC (type 0xC0) does not: the next command answered with
+    // EEPROM[0x0502]=0x2040 NACK. Wait out tWC before any further command.
+    io_.pause_us(kWriteCycleUs);
     return owner_is_master(detail);
 }
 bool EepromAccess::write_word(std::uint16_t offset, std::uint16_t value, std::string& detail) {

@@ -61,7 +61,6 @@ void ArmController::populate_axes_metadata() {
         ax.ethercat_state = SoemBus::al_state_str(raw.state);
         ax.vendor_id = bus_.slave_vendor_id(i);
         ax.product_code = bus_.slave_product_code(i);
-        ax.axis_name = slave_to_axis_name(i, n, (ax.vendor_id == kFairinoVendorId) || any_fairino);
 
         if ((raw.mbx_proto & ECT_MBXPROT_COE) != 0) {
             bus_.read_sdo(i, SDO_IDENTITY_OBJECT, 3, ax.revision_num);
@@ -71,10 +70,16 @@ void ArmController::populate_axes_metadata() {
         }
 
         ax.is_servo = is_eligible_servo(bus_, i);
+        ax.axis_name = ax.is_servo
+            ? slave_to_axis_name(i, n, (ax.vendor_id == kFairinoVendorId) || any_fairino)
+            : ("S" + std::to_string(i));
         const DriveCapabilities caps = inspect_drive_capabilities(bus_, i, ax.vendor_id, ax.product_code, ax.dev_name);
         ax.vendor_name = caps.vendor_name;
         ax.model_name = caps.model_name;
-        ax.fixed_csp = caps.fixed_csp_mode;
+        if (!ax.is_servo && ax.vendor_id == kFairinoVendorId && ax.model_name.rfind("ART-", 0) == 0) {
+            ax.model_name = ax.dev_name.empty() ? "Fr_Cobot_Axle" : ax.dev_name;
+        }
+        ax.fixed_csp = ax.is_servo && caps.fixed_csp_mode;
 
         if (ax.is_servo) {
             ax.counts_per_rev = resolve_counts_per_rev(bus_, i, ax.vendor_id);
@@ -109,7 +114,10 @@ std::vector<AxisStatus> ArmController::scan_status(bool verbose_params) {
         ax.station_alias = raw.aliasadr;
         ax.ethercat_state = SoemBus::al_state_str(raw.state);
 
-        if ((raw.mbx_proto & ECT_MBXPROT_COE) != 0) {
+        if (!ax.is_servo) {
+            ax.cia402_state = ((raw.mbx_proto & ECT_MBXPROT_COE) != 0) ? "非伺服模块" : "不支持CoE";
+            ax.error_desc = "-";
+        } else if ((raw.mbx_proto & ECT_MBXPROT_COE) != 0) {
             bus_.read_sdo(i, SDO_STATUS_WORD, 0, ax.status_word);
             ax.is_fault = (ax.status_word & SW_FAULT_BIT) != 0;
             ax.cia402_state = decode_cia402_state(ax.status_word);

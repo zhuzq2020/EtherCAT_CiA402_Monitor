@@ -251,20 +251,52 @@ std::string vendor_id_to_name(std::uint32_t vendor_id) {
     }
 }
 
+bool evaluate_servo_eligibility(bool has_coe,
+                                std::uint32_t vendor_id,
+                                std::uint32_t product_code,
+                                bool has_device_type,
+                                std::uint32_t device_type,
+                                bool has_status_word) {
+    if (!has_coe) return false;
+    if (vendor_id == kFairinoVendorId && product_code == kFairinoAxleProductCode) {
+        return false;
+    }
+
+    const bool known_vendor = (vendor_id == kTongchuanVendorId ||
+                               vendor_id == kEyouVendorId ||
+                               vendor_id == kFairinoVendorId);
+    if (has_device_type) {
+        const std::uint16_t profile = static_cast<std::uint16_t>(device_type & 0xFFFFU);
+        if (profile == 402U) return true;
+        if (!known_vendor) return false;
+        // Known vendor reporting a non-402 profile (e.g. CiA-401 end-effector / I/O module):
+        // require CiA-402 Statusword (0x6041) to confirm it is actually a drive.
+        return has_status_word;
+    }
+    return known_vendor;
+}
+
 bool is_eligible_servo(SoemBus& bus, int slave) {
     if (slave < 1 || slave > bus.slave_count()) return false;
     const auto& s = bus.raw_slave(slave);
-    if ((s.mbx_proto & ECT_MBXPROT_COE) == 0) return false;
+    const bool has_coe = (s.mbx_proto & ECT_MBXPROT_COE) != 0;
+    if (!has_coe) return false;
 
     const std::uint32_t vendor = bus.slave_vendor_id(slave);
-    if (vendor == kTongchuanVendorId || vendor == kEyouVendorId || vendor == kFairinoVendorId) {
-        return true;
+    const std::uint32_t product = bus.slave_product_code(slave);
+    if (vendor == kFairinoVendorId && product == kFairinoAxleProductCode) {
+        return false;
     }
+
     std::uint32_t device_type = 0;
-    if (bus.read_sdo(slave, SDO_DEVICE_TYPE, 0, device_type)) {
-        return (device_type & 0xFFFFU) == 402U;
+    const bool has_device_type = bus.read_sdo(slave, SDO_DEVICE_TYPE, 0, device_type);
+    bool has_status_word = false;
+    if (has_device_type && (device_type & 0xFFFFU) != 402U &&
+        (vendor == kTongchuanVendorId || vendor == kEyouVendorId || vendor == kFairinoVendorId)) {
+        std::uint16_t sw = 0;
+        has_status_word = bus.read_sdo(slave, SDO_STATUS_WORD, 0, sw);
     }
-    return false;
+    return evaluate_servo_eligibility(has_coe, vendor, product, has_device_type, device_type, has_status_word);
 }
 
 DriveCapabilities inspect_drive_capabilities(SoemBus&, int slave,
@@ -274,6 +306,13 @@ DriveCapabilities inspect_drive_capabilities(SoemBus&, int slave,
     DriveCapabilities caps;
     caps.vendor = classify_vendor(vendor_id);
     caps.vendor_name = vendor_id_to_name(vendor_id);
+
+    if (vendor_id == kFairinoVendorId && product_code == kFairinoAxleProductCode) {
+        caps.model_name = dev_name.empty() ? "Fr_Cobot_Axle" : dev_name;
+        caps.fixed_csp_mode = false;
+        caps.supports_set_zero = false;
+        return caps;
+    }
 
     const auto* prof = get_vendor_profile(vendor_id);
     if (prof) {

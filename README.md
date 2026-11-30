@@ -45,7 +45,7 @@ ctest --test-dir build --output-on-failure
 | `status` | 扫描总线拓扑、厂商、型号、CiA-402 状态、故障码与位置（`--detail` 显示详情） | `status` / `status --detail` |
 | `read-sdo` | 读取指定 CoE SDO 对象（默认全部从站，subindex 默认 0） | `read-sdo --axis J1 --index 0x6064` |
 | `write-sdo` | 写入指定 CoE SDO 对象（需 `--confirm`） | `write-sdo --axis S2 --index 0x6060 --type i8 --value 8 --confirm` |
-| `set-zero` | 标定当前位置为编码器零点（支持同川/意优，需 `--confirm`） | `set-zero --axis D18 --confirm` / `--all --confirm` |
+| `set-zero` | 标定当前位置为编码器零点（支持法奥/同川/意优，需 `--confirm`） | `set-zero --axis D18 --confirm` / `--all --confirm` |
 | `jog` | 单轴相对平滑点动并保持终点 | `jog J7 5.0 3000` 或 `jog --axis J7 --deg 5.0 --ms 3000` |
 | `jog-abs` | 单轴平滑点动到绝对物理角度并保持终点 | `jog-abs J4 90.0 8000` 或 `jog --axis J4 --deg 90 --abs` |
 | `zero` | 单轴从当前位置平滑运动归零 `0.000°` | `zero J7 5000` |
@@ -61,7 +61,7 @@ python3 scripts/pose_control.py -i eno0 --mode repeat --speed 20.0 --interval 2.
 python3 scripts/pose_control.py -i eno0 --axes S2,S3,S4,S5,S6,S7,S8 --mode once
 python3 scripts/pose_control.py --dry-run
 
-# EEPROM SII 备份与 Alias 读写
+# EEPROM SII 备份与 Alias 读写（法奥 / 同川 / 意优均走标准 SII EEPROM 流程，写完后需重新上电生效）
 python3 scripts/backup_sii.py -i eno0 --slave 1 --backup ./backups/sii.bin
 python3 scripts/read_alias.py -i eno0 --slave 1
 python3 scripts/write_alias.py -i eno0 --slave 1 --alias 18 --backup ./backups/sii.bin --confirm WRITE-EEPROM-ALIAS
@@ -70,3 +70,5 @@ python3 scripts/write_alias.py -i eno0 --slave 1 --alias 18 --backup ./backups/s
 python3 scripts/configure_pdo.py -i eno0 --slave 2
 python3 scripts/configure_pdo.py -i eno0 --slaves 2-8 --confirm --backup-dir ./backups/pdo-batch --save
 ```
+
+> **注意（网口独占）**：运行前请确保同一网口上没有其他 EtherCAT 主站在运行（例如 IgH 内核主站 `ec_master` / `ec_generic` 或 EC-Master）。若检测到网口上已有 `0x88A4` 原始套接字或已绑定该网口的 `ec_master`，`arm_maint` 会自动拦截并提示卸载命令（`sudo rmmod ec_generic ec_master`），防止抢总线导致 ESC 寄存器读失败（`WKC=0`/`WKC=7`）或 EEPROM 写入损坏。

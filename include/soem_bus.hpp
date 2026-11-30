@@ -32,6 +32,24 @@ private:
     int fd_{-1};
 };
 
+// Another EtherCAT master (IgH ec_generic kernel module, EC-Master, another SOEM
+// tool) sharing the NIC interleaves frames with ours: FPRD replies carry foreign
+// WKCs (e.g. WKC=7 from an IgH BRD), SDO mailboxes break, and the IgH idle
+// thread rescans station addresses and reads SII concurrently, which makes
+// EEPROM access fail with WKC=0. Detect it before opening the NIC.
+struct ForeignMasterInfo {
+    int packet_sockets{0};      // AF_PACKET sockets bound to ETH_P_ECAT (0x88A4) on this NIC
+    bool igh_loaded{false};     // /sys/module/ec_master present
+    bool igh_bound{false};      // IgH main/backup device MAC matches this NIC
+    std::string igh_devices;    // raw IgH main_devices parameter
+    bool detected() const noexcept { return packet_sockets > 0 || igh_bound; }
+};
+// Parses /proc/net/packet content; counts sockets with Proto 88a4 on ifindex
+// (or on ifindex 0 = all interfaces).
+int count_ecat_packet_sockets(const std::string& proc_net_packet, unsigned ifindex);
+ForeignMasterInfo detect_foreign_master(const std::string& iface);
+std::string describe_foreign_master(const std::string& iface, const ForeignMasterInfo& info);
+
 // Byte offsets discovered dynamically from 0x1C12 / 0x1C13 PDO mappings.
 struct PdoAxisLayout {
     int cw{-1};            // 0x6040:00 uint16 (required)
@@ -92,6 +110,8 @@ public:
     void close();
 
     bool is_initialized() const noexcept { return initialized_; }
+    // True when another EtherCAT master was detected and overridden via env.
+    bool shared_nic() const noexcept { return shared_nic_; }
     bool is_operational() const noexcept { return operational_; }
     int slave_count() const noexcept { return slave_count_; }
     const std::string& iface() const noexcept { return iface_; }
@@ -172,6 +192,7 @@ private:
     int slave_count_{0};
     int expected_wkc_{0};
     bool initialized_{false};
+    bool shared_nic_{false};
     bool operational_{false};
 
     std::vector<bool> active_mask_;       // 1-based [1..slave_count_]

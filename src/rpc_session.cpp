@@ -313,6 +313,10 @@ int run_rpc_session(ArmController& controller) {
                 rpc_out << "ERR EEPROM 会话已打开\n" << std::flush;
                 continue;
             }
+            if (bus.shared_nic()) {
+                rpc_out << "ERR 网口与其他 EtherCAT 主站共用 (ARM_MAINT_ALLOW_SHARED_NIC=1)，禁止访问 EEPROM\n" << std::flush;
+                continue;
+            }
             EepromSession sess;
             sess.io = std::make_unique<BusEepromIo>(bus, slave);
             sess.access = std::make_unique<EepromAccess>(*sess.io, &std::cerr);

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""安全备份后写入从站 Station Alias (支持 同川 / 意优 / 标准 CiA-402)。"""
+"""安全备份后写入从站 Station Alias (支持 同川 / 意优 / 法奥 / 标准 CiA-402)。"""
 
 import argparse
 import os
@@ -29,8 +29,10 @@ from soem_rpc import RpcError, SoemRpc
 
 TONGCHUAN_VENDOR_ID = 0x00075500
 EYOU_VENDOR_ID = 0x00001097
+FAIRINO_VENDOR_ID = 0x00000CA0
 SDO_TC_ECAT_ALARM = 0x302D
 SDO_EYOU_EEPROM_UNLOCK = 0x2679
+SDO_FAIRINO_COMM_PARAM = 0x2021
 SDO_STATUS_WORD = 0x6041
 EC_STATE_INIT = 0x01
 EC_STATE_PRE_OP = 0x02
@@ -91,7 +93,15 @@ def main() -> int:
                 return 1
 
             if s_info["mbx_proto"] & 0x04:
-                sw = rpc.read_sdo_int(args.slave, SDO_STATUS_WORD, 0)
+                try:
+                    sw = rpc.read_sdo_int(args.slave, SDO_STATUS_WORD, 0)
+                except RpcError as exc:
+                    print(
+                        f"[失败] 无法读取 0x6041 状态字 ({exc})，无法确认驱动器未使能；"
+                        "请检查从站 CoE 通信或重新上电后重试",
+                        file=sys.stderr,
+                    )
+                    return 1
                 if sw & 0x0004:
                     print("[失败] 驱动器处于 Operation Enabled 状态，禁止写 EEPROM", file=sys.stderr)
                     return 1
@@ -107,6 +117,19 @@ def main() -> int:
                 if alarm != 0:
                     print("[失败] 同川 ECAT 报警未清除，未执行 EEPROM 写入", file=sys.stderr)
                     return 1
+            elif vendor == FAIRINO_VENDOR_ID:
+                # 法奥 ART 通用关节的 Station Alias 与同川一样存放在标准 SII word 4，
+                # 走下方标准 EEPROM 流程即可。0x2021 (sCommPara) 是驱动器内部 485/
+                # 地址表参数，与 ESC Alias 无关；FR 量产关节若启用"指定地址"且与主站
+                # 配置不一致会报 0x0003，因此这里只读不写。
+                try:
+                    comm = [
+                        int.from_bytes(rpc.read_sdo(args.slave, SDO_FAIRINO_COMM_PARAM, sub), "little", signed=True)
+                        for sub in (2, 3, 4)
+                    ]
+                    print(f"[EEPROM] 法奥 0x2021 通信参数(只读): 接口={comm[0]}, 地址选择={comm[1]}, 通信地址={comm[2]}；走标准 SII 流程")
+                except RpcError as exc:
+                    print(f"[EEPROM] 法奥 0x2021 通信参数读取失败 (不影响 SII 写入): {exc}")
 
             eyou_unlocked = False
             eeprom_acquired = False

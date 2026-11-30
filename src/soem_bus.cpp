@@ -6,17 +6,20 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cctype>
 #include <chrono>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
+#include <fstream>
 #include <iostream>
 #include <net/if.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sstream>
-#include <sys/file.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 namespace robot_maint {
@@ -50,6 +53,79 @@ void store_le(std::uint8_t* p, std::uint32_t val, unsigned bytes) {
 
 } // namespace
 
+int count_ecat_packet_sockets(const std::string& proc_net_packet, unsigned ifindex) {
+    std::istringstream in(proc_net_packet);
+    std::string line;
+    int count = 0;
+    bool header = true;
+    while (std::getline(in, line)) {
+        if (header) { header = false; continue; }
+        std::istringstream fields(line);
+        std::string sk, refcnt, type, proto;
+        unsigned long iface = 0;
+        if (!(fields >> sk >> refcnt >> type >> proto >> iface)) continue;
+        for (auto& c : proto) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (proto == "88a4" && (iface == ifindex || iface == 0)) ++count;
+    }
+    return count;
+}
+
+namespace {
+std::string read_text_file(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) return {};
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+std::string lower_trim(std::string s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+} // namespace
+
+ForeignMasterInfo detect_foreign_master(const std::string& iface) {
+    ForeignMasterInfo info;
+    const unsigned index = ::if_nametoindex(iface.c_str());
+    if (index != 0) {
+        info.packet_sockets = count_ecat_packet_sockets(read_text_file("/proc/net/packet"), index);
+    }
+    std::ifstream probe("/sys/module/ec_master/refcnt");
+    info.igh_loaded = static_cast<bool>(probe);
+    if (info.igh_loaded) {
+        const std::string mac = lower_trim(read_text_file("/sys/class/net/" + iface + "/address"));
+        const std::string main_dev = lower_trim(read_text_file("/sys/module/ec_master/parameters/main_devices"));
+        const std::string backup_dev = lower_trim(read_text_file("/sys/module/ec_master/parameters/backup_devices"));
+        info.igh_devices = main_dev;
+        if (!mac.empty() && (main_dev.find(mac) != std::string::npos ||
+                             backup_dev.find(mac) != std::string::npos)) {
+            info.igh_bound = true;
+        }
+    }
+    return info;
+}
+
+std::string describe_foreign_master(const std::string& iface, const ForeignMasterInfo& info) {
+    std::ostringstream out;
+    out << "[错误] 网口 " << iface << " 上已有其他 EtherCAT 主站在收发报文";
+    if (info.packet_sockets > 0) out << " (检测到 " << info.packet_sockets << " 个 EtherType 0x88A4 原始套接字)";
+    out << "。\n";
+    if (info.igh_bound || info.igh_loaded) {
+        out << "       IgH EtherCAT 内核主站 ec_master 已加载"
+            << (info.igh_bound ? " 并绑定到该网口 (main_devices=" + info.igh_devices + ")" : "")
+            << "，其 Idle 线程会持续扫描总线、改写站地址、抢占 SII EEPROM，\n"
+            << "       导致 SOEM 寄存器读写 WKC 异常 (如 \"读寄存器 0x500 失败，WKC=0\")、SDO 全部失败、Alias 无法烧写。\n"
+            << "       请先停止 IgH 主站后再运行本工具:\n"
+            << "         sudo rmmod ec_generic ec_master      # 或使用原项目的 /etc/init.d/ethercat stop\n"
+            << "       用完后可按原方式重新加载 (例如 whole_robot_control_cpp_sdk_igh/scripts/start.sh)。\n";
+    } else {
+        out << "       请关闭占用该网口的其他 EtherCAT 程序 (EC-Master / SOEM / TwinCAT 等) 后重试。\n";
+    }
+    out << "       如确认需强制共用网口 (结果不可信)，可设置环境变量 ARM_MAINT_ALLOW_SHARED_NIC=1。\n";
+    return out.str();
+}
+
 InterfaceLock::~InterfaceLock() {
     release();
 }
@@ -72,15 +148,29 @@ bool InterfaceLock::acquire(const std::string& iface, std::string& error) {
         error = "网卡不存在: " + iface;
         return false;
     }
-    const auto path = "/tmp/arm_maint-ifindex-" + std::to_string(index) + ".lock";
-    fd_ = ::open(path.c_str(), O_CREAT | O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0644);
-    struct stat st{};
-    if (fd_ < 0 || ::fstat(fd_, &st) || !S_ISREG(st.st_mode) || ::flock(fd_, LOCK_EX | LOCK_NB)) {
-        if (fd_ >= 0) {
-            ::close(fd_);
-            fd_ = -1;
+    fd_ = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd_ < 0) {
+        error = "无法创建网口锁 (" + iface + "): " + std::strerror(errno);
+        return false;
+    }
+
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    const std::string name = "arm_maint-ifindex-" + std::to_string(index);
+    addr.sun_path[0] = '\0';
+    std::memcpy(addr.sun_path + 1, name.data(), name.size());
+    const auto addr_len =
+        static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1 + name.size());
+
+    if (::bind(fd_, reinterpret_cast<const struct sockaddr*>(&addr), addr_len) != 0) {
+        const int err = errno;
+        ::close(fd_);
+        fd_ = -1;
+        if (err == EADDRINUSE) {
+            error = "网口 " + iface + " 正被其他进程占用";
+        } else {
+            error = "无法锁定网口 " + iface + ": " + std::strerror(err);
         }
-        error = "网口 " + iface + " 正被其他进程占用";
         return false;
     }
     return true;
@@ -111,12 +201,25 @@ std::string SoemBus::al_state_str(std::uint16_t state) {
 bool SoemBus::init(bool acquire_lock) {
     close();
     std::memset(&context_, 0, sizeof(context_));
+    shared_nic_ = false;
 
     if (acquire_lock) {
         std::string lock_err;
         if (!lock_.acquire(iface_, lock_err)) {
             std::cerr << "[错误] " << lock_err << '\n';
             return false;
+        }
+        // Must run before ecx_init(): afterwards our own 0x88A4 socket exists.
+        const auto foreign = detect_foreign_master(iface_);
+        if (foreign.detected()) {
+            const char* allow = std::getenv("ARM_MAINT_ALLOW_SHARED_NIC");
+            std::cerr << describe_foreign_master(iface_, foreign);
+            if (!(allow && std::string(allow) == "1")) {
+                lock_.release();
+                return false;
+            }
+            shared_nic_ = true;
+            std::cerr << "[警告] ARM_MAINT_ALLOW_SHARED_NIC=1，继续运行；禁止在此状态下写 EEPROM。\n";
         }
     }
 

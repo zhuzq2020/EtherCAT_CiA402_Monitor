@@ -68,6 +68,74 @@ int main() {
         check(!is_operation_enabled(0x0021), "0x0021 not enabled");
         check(is_disabled_state(0x0040) && is_disabled_state(0x0021), "disabled states");
 
+        // 6. InterfaceLock mutual exclusion (abstract AF_UNIX socket, no /tmp file)
+        {
+            InterfaceLock lock1;
+            InterfaceLock lock2;
+            std::string lock_err;
+            check(lock1.acquire("lo", lock_err) && lock1.fd() >= 0, "lock1 acquire lo");
+            check(!lock2.acquire("lo", lock_err) && lock_err.find("正被其他进程占用") != std::string::npos,
+                  "lock2 blocked while lock1 held");
+            lock1.release();
+            check(lock1.fd() < 0, "lock1 released");
+            check(lock2.acquire("lo", lock_err) && lock2.fd() >= 0, "lock2 acquire after lock1 release");
+            check(!lock1.acquire("bad/iface", lock_err), "invalid iface rejected");
+            check(!lock1.acquire("no_such_nic99", lock_err), "nonexistent iface rejected");
+        }
+
+        // 7. Foreign EtherCAT master detection (/proc/net/packet parsing)
+        {
+            const std::string proc =
+                "sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n"
+                "ffff9b042bbb9000 3      3    88a4   2     1 1280   0      486181\n"
+                "ffff9b04c679a800 3      2    888e   5     1 0      0      1024049\n"
+                "ffff9b049c650000 3      2    0806   2     1 0      0      1021755\n";
+            check(count_ecat_packet_sockets(proc, 2) == 1, "IgH ec_generic 0x88a4 socket on ifindex 2");
+            check(count_ecat_packet_sockets(proc, 3) == 0, "no 0x88a4 socket on ifindex 3");
+            check(count_ecat_packet_sockets(proc.substr(0, proc.find('\n') + 1), 2) == 0, "header only");
+            const std::string any =
+                "sk RefCnt Type Proto Iface R Rmem User Inode\n"
+                "ffff 3 3 88A4 0 1 0 0 1\n";
+            check(count_ecat_packet_sockets(any, 7) == 1, "0x88a4 on all interfaces counts");
+            ForeignMasterInfo none;
+            check(!none.detected(), "empty info not detected");
+            ForeignMasterInfo igh;
+            igh.igh_loaded = igh.igh_bound = true;
+            igh.igh_devices = "00:e2:69:a2:47:e1";
+            check(igh.detected() && describe_foreign_master("enp2s0", igh).find("rmmod ec_generic ec_master")
+                                        != std::string::npos, "IgH hint printed");
+        }
+
+        // 8. Servo eligibility & Fairino end-effector (Fr_Cobot_Axle) exclusion
+        {
+            check(evaluate_servo_eligibility(true, kFairinoVendorId, 0x00000002U, true, 0x00000192U, false),
+                  "Fairino joint servo (0x1000=402) is eligible");
+            check(evaluate_servo_eligibility(true, kFairinoVendorId, 0x00000002U, false, 0, false),
+                  "Fairino joint servo falls back to eligible when 0x1000 unreadable");
+            check(!evaluate_servo_eligibility(true, kFairinoVendorId, kFairinoAxleProductCode, false, 0, false),
+                  "Fairino Fr_Cobot_Axle (product 0x4) excluded even without SDO");
+            check(!evaluate_servo_eligibility(true, kFairinoVendorId, kFairinoAxleProductCode, true, 0x00000191U, false),
+                  "Fairino Fr_Cobot_Axle (0x1000=401) excluded");
+            check(!evaluate_servo_eligibility(true, kFairinoVendorId, 0x00000009U, true, 0x00000191U, false),
+                  "Other Fairino non-402 peripheral without 0x6041 excluded");
+            check(evaluate_servo_eligibility(true, kTongchuanVendorId, 0x2U, true, 0, true),
+                  "Tongchuan drive with 0x1000=0 and valid 0x6041 eligible");
+            check(!evaluate_servo_eligibility(true, kTongchuanVendorId, 0x99U, true, 0x00000191U, false),
+                  "Tongchuan non-402 I/O module without 0x6041 excluded");
+            check(!evaluate_servo_eligibility(false, kFairinoVendorId, 0x2U, false, 0, false),
+                  "Non-CoE slave excluded");
+            check(evaluate_servo_eligibility(true, 0x12345678U, 1U, true, 0x00020192U, false),
+                  "Generic CiA-402 drive eligible");
+            check(!evaluate_servo_eligibility(true, 0x12345678U, 1U, true, 0x00000191U, true),
+                  "Generic non-402 device excluded");
+
+            SoemBus dummy_bus("lo");
+            const auto axle_caps = inspect_drive_capabilities(
+                dummy_bus, 8, kFairinoVendorId, kFairinoAxleProductCode, "Fr_Cobot_Axle");
+            check(axle_caps.model_name == "Fr_Cobot_Axle" && !axle_caps.fixed_csp_mode && !axle_caps.supports_set_zero,
+                  "Fairino Fr_Cobot_Axle capabilities");
+        }
+
         std::cout << "SDK core unit checks passed\n";
         return 0;
     } catch (const std::exception& e) {

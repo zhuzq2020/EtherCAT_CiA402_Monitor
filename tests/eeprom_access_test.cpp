@@ -23,6 +23,9 @@ struct FakeIo final : EepromIo {
     std::uint16_t error_after_write{0};
     int fail_write_reg{-1}, fail_read_reg{-1};
     std::uint64_t clock{0};
+    std::uint64_t write_cycle_us{0}, last_write_clock{0};
+    bool have_last_write{false};
+    unsigned nacked_commands{0};
     FakeIo() { memory[0] = 0x0c80; memory[1] = 0x6681; memory[7] = 0x62; }
     int read(std::uint16_t reg, void* data, std::size_t size) override {
         if (reg == fail_read_reg) return 0;
@@ -64,7 +67,16 @@ struct FakeIo final : EepromIo {
         } else if (reg == 0x502) {
             check((size == 2 || size == 10) && bytes[1] != 0, "no implicit error clearing");
             check(config == 2 && access == 0, "command retains EC-Master-style force override");
+            if (write_cycle_us && have_last_write && clock - last_write_clock < write_cycle_us) {
+                // Serial EEPROM still in its internal write cycle: I2C NACK.
+                status |= 0x2000;
+                ++nacked_commands;
+                busy_reads = 2;
+                return 1;
+            }
             if (bytes[1] == 2) {
+                last_write_clock = clock;
+                have_last_write = true;
                 check(size == 10 && bytes[0] == 1, "write enable/address/data accompany WRITE");
                 check(bytes[4] == 0 && bytes[5] == 0, "32-bit word address upper bytes");
                 check(bytes[8] == 0 && bytes[9] == 0, "complete 32-bit data register with zero upper word");
@@ -248,6 +260,20 @@ int main() {
             check(!access.write_config_header(header,error) && io.write_commands == 1,
                   "stop at first header transport/controller error");
             check(io.read_commands == 0, "do not clear header error by reading EEPROM");
+        }
+        {
+            // Fairino ART joint: EEPROM NACKs any command during its internal
+            // write cycle (tWC). Header transaction must wait it out.
+            FakeIo io; io.write_cycle_us = 5000;
+            io.memory[7] = sii_crc(io.memory.data());
+            EepromAccess access(io, nullptr, 2);
+            check(access.acquire(error), "acquire tWC device");
+            std::array<std::uint16_t,8> header{};
+            std::copy_n(io.memory.begin(),8,header.begin());
+            header[4] = 1; header[7] = sii_crc(header.data());
+            check(access.write_config_header(header,error), "header write waits for EEPROM write cycle");
+            check(io.nacked_commands == 0 && io.write_commands == 8, "no NACK, eight content writes");
+            check(io.memory[4] == 1 && io.memory[7] == header[7], "Alias and CRC persisted on tWC device");
         }
         std::cout << "EEPROM ownership, register protocol, header transaction and failure-path checks passed\n";
     } catch (const std::exception& error) {

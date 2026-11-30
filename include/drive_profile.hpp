@@ -13,6 +13,10 @@ constexpr std::uint32_t kTongchuanVendorId = 0x00075500U;
 constexpr std::uint32_t kEyouVendorId      = 0x00001097U;
 constexpr std::uint32_t kFairinoVendorId   = 0x00000CA0U;
 
+// Known non-servo EtherCAT peripherals sharing a servo vendor ID
+// Fairino Fr_Cobot_Axle (微芯末端模块): Vendor=0x0CA0, Product=0x0004, 0x1000!=402
+constexpr std::uint32_t kFairinoAxleProductCode = 0x00000004U;
+
 // Tongchuan Vendor SDOs
 constexpr std::uint16_t SDO_TC_ECAT_ALARM       = 0x302DU; // Pr0.45 ECAT alarm
 constexpr std::uint16_t SDO_TC_SET_ZERO         = 0x3801U; // Pr8.01: 5 = encoder zero
@@ -64,6 +68,13 @@ const ArmVendorProfile* get_vendor_profile(std::uint32_t vendor_id);
 
 DriveVendor classify_vendor(std::uint32_t vendor_id);
 std::string vendor_id_to_name(std::uint32_t vendor_id);
+
+bool evaluate_servo_eligibility(bool has_coe,
+                                std::uint32_t vendor_id,
+                                std::uint32_t product_code,
+                                bool has_device_type,
+                                std::uint32_t device_type,
+                                bool has_status_word);
 
 bool is_eligible_servo(SoemBus& bus, int slave);
 
