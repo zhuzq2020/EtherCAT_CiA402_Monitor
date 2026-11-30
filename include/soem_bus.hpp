@@ -61,6 +61,7 @@ struct PdoAxisLayout {
     int actual_vel{-1};    // 0x606C:00 int32  (optional)
     int actual_torque{-1}; // 0x6077:00 int16  (optional)
     int error_code{-1};    // 0x603F:00 uint16 (optional)
+    int torque_sensor{-1}; // 0x3013:00 int32  (optional, Fairino high 16-bit = mV)
     unsigned rx_bits{0};
     unsigned tx_bits{0};
     bool valid() const noexcept {
@@ -82,6 +83,9 @@ struct PdoAxisFeedback {
     std::int16_t actual_torque{0};
     std::uint16_t error_code{0};
     std::int8_t mode_display{8};
+    bool has_torque_sensor{false};
+    std::int32_t torque_sensor_raw{0};
+    std::int16_t torque_sensor_mv{0};
 };
 
 struct BusDiagnostics {

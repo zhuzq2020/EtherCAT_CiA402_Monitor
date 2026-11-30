@@ -32,8 +32,10 @@ constexpr std::uint16_t SDO_SOFTWARE_POSITION_LIMIT = 0x607DU; // Sub 1: min (in
 constexpr std::uint16_t SDO_POSITION_UNITS_PER_REV  = 0x608FU; // Sub 1: uint32 counts/rev
 constexpr std::uint16_t SDO_GEAR_RATIO_COE          = 0x6091U; // Sub 1: num, Sub 2: den
 constexpr std::uint16_t SDO_VELOCITY_OFFSET         = 0x60B1U; // int32
+constexpr std::uint16_t SDO_TORQUE_SENSOR           = 0x3013U; // int32 (Fairino TxPDO: high 16-bit = mV)
 
 // CiA-402 Controlword Commands
+constexpr std::uint16_t CW_DISABLE_VOLTAGE          = 0x0000U;
 constexpr std::uint16_t CW_SHUTDOWN                 = 0x0006U;
 constexpr std::uint16_t CW_SWITCH_ON                = 0x0007U;
 constexpr std::uint16_t CW_ENABLE_OPERATION         = 0x000FU;

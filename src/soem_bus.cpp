@@ -396,6 +396,7 @@ bool SoemBus::discover_side_mapping(int slave, std::uint16_t assignment, bool ou
                     else if (obj == SDO_ACTUAL_VELOCITY)  { field = &layout.actual_vel;    expected_bits = 32; }
                     else if (obj == SDO_ACTUAL_TORQUE)    { field = &layout.actual_torque; expected_bits = 16; }
                     else if (obj == SDO_ERROR_CODE)       { field = &layout.error_code;    expected_bits = 16; }
+                    else if (obj == SDO_TORQUE_SENSOR)    { field = &layout.torque_sensor; expected_bits = 32; }
                 }
             }
             if (field) {
@@ -854,6 +855,12 @@ PdoCycleResult SoemBus::execute_one_cycle(const std::vector<PdoAxisCmd>& cmds,
             }
             if (l.error_code >= 0) {
                 fb.error_code = static_cast<std::uint16_t>(load_le(in_ptr + l.error_code, 2));
+            }
+            if (l.torque_sensor >= 0) {
+                fb.has_torque_sensor = true;
+                fb.torque_sensor_raw = static_cast<std::int32_t>(load_le(in_ptr + l.torque_sensor, 4));
+                fb.torque_sensor_mv = static_cast<std::int16_t>(
+                    static_cast<std::uint32_t>(fb.torque_sensor_raw) >> 16);
             }
             fb.mode_display = (l.mode_disp >= 0) ? static_cast<std::int8_t>(in_ptr[l.mode_disp]) : sdo_modes_[i];
             prev_fb[i] = fb;

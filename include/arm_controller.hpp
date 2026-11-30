@@ -69,6 +69,12 @@ public:
     std::vector<AxisStatus> scan_status(bool verbose_params = false);
     void print_status_table(const std::vector<AxisStatus>& list, bool detailed = false) const;
     bool set_zero(int slave_index, std::string& detail);
+    // Read-only cyclic PDO telemetry in OP (motors stay in Shutdown / disabled; duration_ms=0 runs until Ctrl+C)
+    bool run_monitor(int duration_ms = 5000);
+    // Smooth CiA-402 enable & closed-loop position hold (duration_ms=0 holds until Ctrl+C), then smooth disable
+    bool run_enable(const std::vector<int>& target_slaves, int duration_ms = 3000);
+    // Ensure target servo axes are safely disabled (Controlword=0x0000 in PRE-OP)
+    bool run_disable(const std::vector<int>& target_slaves);
 
     // Reusable Real-Time Motion Session API (OP + 2ms PDO + smooth enable + hold)
     bool open_motion(const std::vector<int>& enable_slaves, std::string& error);

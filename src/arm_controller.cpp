@@ -199,6 +199,296 @@ bool ArmController::set_zero(int slave_index, std::string& detail) {
     return drive_set_zero(bus_, slave_index, detail);
 }
 
+bool ArmController::run_monitor(int duration_ms) {
+    if (!bus_.is_initialized() && !init_bus()) return false;
+
+    const auto active = eligible_servo_slaves();
+    if (active.empty()) {
+        std::cerr << "[错误] 总线上未发现受支持的 CiA-402 伺服轴。\n";
+        return false;
+    }
+
+    std::string err;
+    if (!bus_.enter_operational(active, build_fixed_csp_mask(), err)) {
+        std::cerr << "[错误] " << err << '\n';
+        return false;
+    }
+
+    // Keep all axes strictly disabled (Shutdown / brake engaged) throughout monitor.
+    std::vector<PdoAxisCmd> cmds(bus_.slave_count() + 1);
+    for (int s : active) cmds[s] = {CW_SHUTDOWN, 0, true};
+    bus_.set_all_cmds(cmds);
+
+    std::cout << "\n========================================================================================================\n"
+              << "  实时 PDO 遥测监控 (只读，电机保持 Shutdown 去使能/抱闸；";
+    if (duration_ms > 0) {
+        std::cout << "持续 " << duration_ms << " ms，按 Ctrl+C 可提前退出";
+    } else {
+        std::cout << "持续运行，按 Ctrl+C 退出";
+    }
+    std::cout << ")\n"
+              << "========================================================================================================\n";
+
+    const auto start = std::chrono::steady_clock::now();
+    auto next_print = start;
+    bool ok = true;
+    BusDiagnostics last_diag{};
+
+    while (!is_stop_requested()) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+
+        if (now >= next_print) {
+            std::vector<PdoAxisFeedback> fb;
+            BusDiagnostics diag;
+            if (!bus_.snapshot_feedback(fb, diag)) {
+                std::cerr << "[错误] 无法读取实时 PDO 反馈。\n";
+                ok = false;
+                break;
+            }
+            last_diag = diag;
+            if (!diag.healthy) {
+                std::cerr << "[错误] 实时 PDO 通信异常 (WKC=" << diag.last_wkc
+                          << "/" << diag.expected_wkc << ")，已停止监控。\n";
+                ok = false;
+                break;
+            }
+
+            std::cout << "\n>>> [T=" << std::setw(6) << elapsed_ms << " ms | WKC="
+                      << diag.last_wkc << "/" << diag.expected_wkc
+                      << " | 周期=" << diag.total_cycles
+                      << " | 重试=" << diag.retried_cycles << "] <<<\n"
+                      << std::left
+                      << std::setw(6)  << "轴号"
+                      << std::setw(6)  << "从站"
+                      << std::setw(9)  << "状态字"
+                      << std::setw(22) << "CiA-402 状态"
+                      << std::setw(13) << "实际脉冲"
+                      << std::setw(10) << "角度(°)"
+                      << std::setw(11) << "速度"
+                      << std::setw(13) << "电机力矩(0.1%)"
+                      << std::setw(15) << "扭矩传感器(mV)"
+                      << "故障码\n"
+                      << "----------------------------------------------------------------------------------------------------------------\n";
+
+            for (int s : active) {
+                const auto& ax = axes_[s - 1];
+                const auto& f = fb[s];
+                std::ostringstream sw_ss, err_ss, deg_ss, ts_ss;
+                sw_ss << "0x" << std::hex << std::setw(4) << std::setfill('0') << f.status_word;
+                err_ss << "0x" << std::hex << std::setw(4) << std::setfill('0') << f.error_code;
+                if (ax.counts_per_deg > 0.0) {
+                    deg_ss << std::fixed << std::setprecision(3)
+                           << (static_cast<double>(f.actual_position) / ax.counts_per_deg);
+                } else {
+                    deg_ss << "-";
+                }
+                if (f.has_torque_sensor) {
+                    ts_ss << f.torque_sensor_mv;
+                } else {
+                    ts_ss << "-";
+                }
+
+                std::cout << std::left
+                          << std::setw(6)  << ax.axis_name
+                          << std::setw(6)  << s
+                          << std::setw(9)  << sw_ss.str()
+                          << std::setw(22) << decode_cia402_state(f.status_word)
+                          << std::setw(13) << f.actual_position
+                          << std::setw(10) << deg_ss.str()
+                          << std::setw(11) << f.actual_velocity
+                          << std::setw(13) << f.actual_torque
+                          << std::setw(15) << ts_ss.str()
+                          << err_ss.str() << '\n';
+            }
+            std::cout << std::flush;
+            next_print = now + std::chrono::milliseconds(200);
+        }
+
+        if (duration_ms > 0 && elapsed_ms >= duration_ms) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    bus_.shutdown_operational();
+    std::cout << "\n[完成] PDO 监控已退出并切回 PRE-OP | 总周期=" << last_diag.total_cycles
+              << " | 重试=" << last_diag.retried_cycles
+              << " | 最大交换=" << last_diag.max_cycle_us << "us"
+              << " | 最大抖动=" << last_diag.max_late_us << "us\n\n";
+    return ok;
+}
+
+bool ArmController::run_enable(const std::vector<int>& target_slaves, int duration_ms) {
+    if (!bus_.is_initialized() && !init_bus()) return false;
+
+    const std::vector<int> targets = target_slaves.empty() ? eligible_servo_slaves() : target_slaves;
+    if (targets.empty()) {
+        std::cerr << "[错误] 总线上未发现受支持的 CiA-402 伺服轴。\n";
+        return false;
+    }
+
+    std::ostringstream names_ss;
+    for (std::size_t idx = 0; idx < targets.size(); ++idx) {
+        const int s = targets[idx];
+        if (s < 1 || s > bus_.slave_count() || !axes_[s - 1].is_servo) {
+            std::cerr << "[错误] 目标从站 " << s << " 无效或不是受支持的 CiA-402 伺服轴。\n";
+            return false;
+        }
+        if (idx > 0) names_ss << ",";
+        names_ss << axes_[s - 1].axis_name;
+    }
+
+    std::cout << "\n========================================================================================================\n"
+              << "  伺服使能与闭环保位 (enable: " << names_ss.str() << "；";
+    if (duration_ms > 0) {
+        std::cout << "保持 " << duration_ms << " ms 后自动平稳失能，按 Ctrl+C 可提前退出";
+    } else {
+        std::cout << "持续保持直至按 Ctrl+C 平稳失能";
+    }
+    std::cout << ")\n"
+              << "========================================================================================================\n";
+
+    std::string err;
+    if (!open_motion(targets, err)) {
+        std::cerr << "[错误] " << err << '\n';
+        return false;
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    auto next_print = start;
+    bool ok = true;
+    BusDiagnostics last_diag{};
+
+    while (!is_stop_requested()) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+
+        std::vector<PdoAxisFeedback> fb;
+        BusDiagnostics diag;
+        if (!bus_.snapshot_feedback(fb, diag)) {
+            std::cerr << "[错误] 无法读取实时 PDO 反馈。\n";
+            ok = false;
+            break;
+        }
+        last_diag = diag;
+        if (!check_enabled_health(targets, fb, diag, "使能保位期间", err)) {
+            std::cerr << "[错误] " << err << '\n';
+            ok = false;
+            break;
+        }
+
+        if (now >= next_print) {
+            std::cout << "\n>>> [使能保位 T=" << std::right << std::setw(6) << elapsed_ms
+                      << " ms | WKC=" << diag.last_wkc << "/" << diag.expected_wkc
+                      << " | 周期=" << diag.total_cycles
+                      << " | 重试=" << diag.retried_cycles << "] <<<\n"
+                      << std::left
+                      << std::setw(6)  << "轴号"
+                      << std::setw(6)  << "从站"
+                      << std::setw(9)  << "状态字"
+                      << std::setw(22) << "CiA-402 状态"
+                      << std::setw(13) << "实际脉冲"
+                      << std::setw(10) << "角度(°)"
+                      << std::setw(13) << "电机力矩(0.1%)"
+                      << std::setw(15) << "扭矩传感器(mV)"
+                      << "故障码\n"
+                      << "--------------------------------------------------------------------------------------------------------\n";
+            for (int s : targets) {
+                const auto& ax = axes_[s - 1];
+                const auto& f = fb[s];
+                std::ostringstream sw_ss, err_ss, deg_ss, ts_ss;
+                sw_ss << "0x" << std::hex << std::setw(4) << std::setfill('0') << f.status_word;
+                err_ss << "0x" << std::hex << std::setw(4) << std::setfill('0') << f.error_code;
+                if (ax.counts_per_deg > 0.0) {
+                    deg_ss << std::fixed << std::setprecision(3)
+                           << (static_cast<double>(f.actual_position) / ax.counts_per_deg);
+                } else {
+                    deg_ss << "-";
+                }
+                if (f.has_torque_sensor) ts_ss << f.torque_sensor_mv;
+                else ts_ss << "-";
+
+                std::cout << std::left
+                          << std::setw(6)  << ax.axis_name
+                          << std::setw(6)  << s
+                          << std::setw(9)  << sw_ss.str()
+                          << std::setw(22) << decode_cia402_state(f.status_word)
+                          << std::setw(13) << f.actual_position
+                          << std::setw(10) << deg_ss.str()
+                          << std::setw(13) << f.actual_torque
+                          << std::setw(15) << ts_ss.str()
+                          << err_ss.str() << '\n';
+            }
+            std::cout << std::flush;
+            next_print = now + std::chrono::milliseconds(500);
+        }
+
+        if (duration_ms > 0 && elapsed_ms >= duration_ms) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    close_motion();
+    std::cout << "\n[完成] 伺服已平稳失能并切回 PRE-OP | 总周期=" << last_diag.total_cycles
+              << " | 重试=" << last_diag.retried_cycles
+              << " | 最大交换=" << last_diag.max_cycle_us << "us"
+              << " | 最大抖动=" << last_diag.max_late_us << "us\n\n";
+    return ok;
+}
+
+bool ArmController::run_disable(const std::vector<int>& target_slaves) {
+    if (!bus_.is_initialized() && !init_bus()) return false;
+    if (bus_.is_operational()) {
+        close_motion();
+    }
+
+    const std::vector<int> targets = target_slaves.empty() ? eligible_servo_slaves() : target_slaves;
+    if (targets.empty()) {
+        std::cerr << "[错误] 总线上未发现受支持的 CiA-402 伺服轴。\n";
+        return false;
+    }
+
+    bool all_ok = true;
+    for (int s : targets) {
+        if (s < 1 || s > bus_.slave_count() || !axes_[s - 1].is_servo) {
+            std::cerr << "[错误] 目标从站 " << s << " 无效或不是受支持的 CiA-402 伺服轴。\n";
+            all_ok = false;
+            continue;
+        }
+        const auto& ax = axes_[s - 1];
+        const std::uint16_t cw = CW_DISABLE_VOLTAGE;
+        const bool wrote = bus_.write_sdo(s, SDO_CONTROL_WORD, 0, cw);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+        std::uint16_t sw = 0;
+        const bool read_ok = bus_.read_sdo(s, SDO_STATUS_WORD, 0, sw);
+        const bool disabled = read_ok ? !is_operation_enabled(sw) : wrote;
+
+        std::cout << "  - [" << ax.axis_name << "] 从站 " << s << ": ";
+        if (disabled) {
+            std::cout << "[已失能] 0x6040<=0x0000";
+            if (read_ok) {
+                std::cout << " | SW=0x" << std::hex << std::setw(4) << std::setfill('0') << sw
+                          << std::dec << std::setfill(' ') << " (" << decode_cia402_state(sw) << ")";
+            }
+            std::cout << " | 总线=" << SoemBus::al_state_str(bus_.raw_slave(s).state) << '\n';
+        } else {
+            std::cout << "[失能失败] ";
+            if (read_ok) {
+                std::cout << "驱动仍处于使能态 SW=0x" << std::hex << std::setw(4) << std::setfill('0') << sw
+                          << std::dec << std::setfill(' ');
+            } else {
+                std::cout << "写入 0x6040 失败";
+            }
+            std::cout << '\n';
+            all_ok = false;
+        }
+    }
+    return all_ok;
+}
+
 bool ArmController::enable_axes_smoothly(const std::vector<int>& enable_slaves,
                                          int timeout_ms,
                                          std::string& error) {

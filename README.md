@@ -43,6 +43,9 @@ ctest --test-dir build --output-on-failure
 | 命令 | 功能 | 示例 |
 | --- | --- | --- |
 | `status` | 扫描总线拓扑、厂商、型号、CiA-402 状态、故障码与位置（`--detail` 显示详情） | `status` / `status --detail` |
+| `monitor` | 进入 OP 进行只读 PDO 实时遥测（电机保持去使能/抱闸，含法奥 `0x3013` 扭矩传感器 mV；`0`=持续至 Ctrl+C） | `monitor 5000` / `monitor 0` |
+| `enable` | 平滑使能并闭环保位，到期或按 Ctrl+C 后自动平稳失能（支持单轴/多轴/`0`/`--all`；`0`ms=持续至 Ctrl+C） | `enable J7 3000` / `enable J1,J2 0` / `enable --all 3000` |
+| `disable` | 安全失能指定轴或全部轴并保持 `PRE-OP`（默认 `--all`） | `disable` / `disable J7` / `disable --all` |
 | `read-sdo` | 读取指定 CoE SDO 对象（默认全部从站，subindex 默认 0） | `read-sdo --axis J1 --index 0x6064` |
 | `write-sdo` | 写入指定 CoE SDO 对象（需 `--confirm`） | `write-sdo --axis S2 --index 0x6060 --type i8 --value 8 --confirm` |
 | `set-zero` | 标定当前位置为编码器零点（支持法奥/同川/意优，需 `--confirm`） | `set-zero --axis D18 --confirm` / `--all --confirm` |

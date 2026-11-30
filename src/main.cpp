@@ -56,6 +56,19 @@ bool parse_positive_int(const std::string& text, int& out) {
     }
 }
 
+bool parse_nonneg_int(const std::string& text, int& out) {
+    if (text.empty() || text[0] == '-' || text[0] == '+') return false;
+    try {
+        std::size_t end = 0;
+        const long val = std::stol(text, &end, 10);
+        if (end != text.size() || val < 0 || val > 3600000L) return false;
+        out = static_cast<int>(val);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 std::string format_sdo_value(const std::vector<std::uint8_t>& bytes) {
     std::ostringstream out;
     out << "长度 " << bytes.size() << " 字节, 原始字节 (低位在前):";
@@ -127,6 +140,9 @@ void show_help(const char* prog) {
               << "  -h, --help            显示本帮助信息\n\n"
               << "通用底层命令:\n"
               << "  status [--detail]     扫描总线拓扑、厂商、型号、CiA-402 状态、故障码与当前位置\n"
+              << "  monitor [ms]          进入 OP 进行只读 PDO 实时遥测 (电机保持去使能；默认 5000ms，0=持续至 Ctrl+C)\n"
+              << "  enable                平滑使能并闭环保位，到期或 Ctrl+C 自动平稳失能: enable <axis[,...]|0|--all> [ms]\n"
+              << "  disable               安全失能指定轴或全部轴并保持 PRE-OP: disable [axis[,...]|0|--all]\n"
               << "  read-sdo              读取 CoE 对象 (--index 0xHHHH [--subindex 0] [--axis A | --all])\n"
               << "  write-sdo             写入 CoE 对象 (--axis A --index 0xHHHH --type u8|i8|u16|i16|u32|i32 --value V --confirm)\n"
               << "  set-zero              标定当前位置为编码器绝对零点 (法奥/同川/意优，需 --axis A | --all --confirm)\n"
@@ -157,6 +173,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> positional;
 
     std::string target_axis;
+    std::vector<std::string> target_axes;
     bool all_axes = false;
     bool confirmed = false;
     bool detailed = false;
@@ -183,6 +200,11 @@ int main(int argc, char** argv) {
         } else if (arg == "--axis") {
             if (++i >= argc) { std::cerr << "[错误] --axis 缺少参数。\n"; return 1; }
             target_axis = argv[i];
+            std::istringstream ss(argv[i]);
+            std::string tok;
+            while (std::getline(ss, tok, ',')) {
+                if (!tok.empty()) target_axes.push_back(tok);
+            }
         } else if (arg == "--all") {
             all_axes = true;
         } else if (arg == "--confirm") {
@@ -198,8 +220,8 @@ int main(int argc, char** argv) {
             }
             has_jog_deg = true;
         } else if (arg == "--ms") {
-            if (++i >= argc || !parse_positive_int(argv[i], jog_ms)) {
-                std::cerr << "[错误] --ms 必须是正整数。\n";
+            if (++i >= argc || !parse_nonneg_int(argv[i], jog_ms)) {
+                std::cerr << "[错误] --ms 必须是非负整数。\n";
                 return 1;
             }
         } else if (arg == "--index" || arg == "--subindex") {
@@ -229,11 +251,98 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (command != "status" && command != "read-sdo" && command != "write-sdo" &&
+    if (command != "status" && command != "monitor" && command != "enable" &&
+        command != "disable" && command != "read-sdo" && command != "write-sdo" &&
         command != "set-zero" && command != "jog" && command != "jog-abs" &&
         command != "zero" && command != "rpc") {
         std::cerr << "[错误] 未知命令: " << command << "，请运行 --help 查看支持命令。\n";
         return 1;
+    }
+
+    int monitor_ms = 5000;
+    if (command == "monitor") {
+        if (positional.size() > 1) {
+            std::cerr << "[错误] monitor 最多接受一个时长参数 (ms)，例如: monitor 5000 或 monitor 0\n";
+            return 1;
+        }
+        if (jog_ms >= 0) {
+            monitor_ms = jog_ms;
+        } else if (positional.size() == 1) {
+            if (!parse_nonneg_int(positional[0], monitor_ms)) {
+                std::cerr << "[错误] 无效的监控时长(ms): " << positional[0] << " (应为 >=0 的整数，0=持续至 Ctrl+C)\n";
+                return 1;
+            }
+        }
+    }
+
+    int enable_ms = 3000;
+    if (command == "enable") {
+        std::size_t pos_idx = 0;
+        if (!all_axes && target_axes.empty()) {
+            if (pos_idx >= positional.size()) {
+                std::cerr << "[错误] enable 必须指定目标轴，例如: enable J7 3000 / enable J1,J2 0 / enable --all 3000\n";
+                return 1;
+            }
+            const std::string& first = positional[pos_idx++];
+            if (first == "0" || first == "all") {
+                all_axes = true;
+            } else {
+                std::istringstream ss(first);
+                std::string tok;
+                while (std::getline(ss, tok, ',')) {
+                    if (!tok.empty()) target_axes.push_back(tok);
+                }
+                if (target_axes.empty()) {
+                    std::cerr << "[错误] 无效的目标轴参数: " << first << '\n';
+                    return 1;
+                }
+            }
+        }
+        if (jog_ms >= 0) {
+            enable_ms = jog_ms;
+            if (pos_idx < positional.size()) {
+                std::cerr << "[错误] enable 多余的位置参数: " << positional[pos_idx] << '\n';
+                return 1;
+            }
+        } else if (pos_idx < positional.size()) {
+            if (!parse_nonneg_int(positional[pos_idx++], enable_ms)) {
+                std::cerr << "[错误] 无效的使能时长(ms): " << positional[pos_idx - 1]
+                          << " (应为 >=0 的整数，0=持续至 Ctrl+C)\n";
+                return 1;
+            }
+            if (pos_idx < positional.size()) {
+                std::cerr << "[错误] enable 多余的位置参数: " << positional[pos_idx] << '\n';
+                return 1;
+            }
+        }
+    }
+
+    if (command == "disable") {
+        if (!all_axes && target_axes.empty()) {
+            if (positional.empty()) {
+                all_axes = true;
+            } else if (positional.size() == 1) {
+                if (positional[0] == "0" || positional[0] == "all") {
+                    all_axes = true;
+                } else {
+                    std::istringstream ss(positional[0]);
+                    std::string tok;
+                    while (std::getline(ss, tok, ',')) {
+                        if (!tok.empty()) target_axes.push_back(tok);
+                    }
+                    if (target_axes.empty()) {
+                        std::cerr << "[错误] 无效的目标轴参数: " << positional[0] << '\n';
+                        return 1;
+                    }
+                }
+            } else {
+                std::cerr << "[错误] disable 参数过多，例如: disable / disable --all / disable J1,J2\n";
+                return 1;
+            }
+        } else if (!positional.empty()) {
+            std::cerr << "[错误] disable 多余的位置参数: " << positional[0] << '\n';
+            return 1;
+        }
     }
 
     if (command == "read-sdo" && !has_sdo_index) {
@@ -290,6 +399,10 @@ int main(int argc, char** argv) {
                 jog_deg = jog_abs_flag ? 0.0 : 1.0;
             }
         }
+        if (jog_ms == 0) {
+            std::cerr << "[错误] " << command << " 的 --ms 必须是正整数。\n";
+            return 1;
+        }
         if (jog_ms < 0) {
             if (pos_idx < positional.size()) {
                 if (!parse_positive_int(positional[pos_idx++], jog_ms)) {
@@ -330,6 +443,25 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (command == "monitor") {
+        return controller.run_monitor(monitor_ms) ? 0 : 1;
+    }
+
+    if (command == "enable" || command == "disable") {
+        std::vector<int> targets;
+        if (!all_axes) {
+            std::string err;
+            if (!robot_maint::resolve_slave_axes(target_axes, total_slaves, targets, err)) {
+                std::cerr << "[错误] " << err << '\n';
+                return 1;
+            }
+        }
+        if (command == "enable") {
+            return controller.run_enable(targets, enable_ms) ? 0 : 1;
+        }
+        return controller.run_disable(targets) ? 0 : 1;
+    }
+
     if (command == "read-sdo") {
         int target_slave = -1;
         if (!all_axes && target_axis.empty()) all_axes = true;
@@ -345,11 +477,20 @@ int main(int argc, char** argv) {
             std::cout << name << " (从站 " << i << ") 0x"
                       << std::hex << std::setw(4) << std::setfill('0') << sdo_index
                       << ":" << std::setw(2) << sdo_subindex << std::dec << ": ";
+            (void)controller.bus().pop_coe_errors();
             if (controller.bus().read_sdo_bytes(i, static_cast<std::uint16_t>(sdo_index),
                                                 static_cast<std::uint8_t>(sdo_subindex), bytes)) {
                 std::cout << format_sdo_value(bytes) << '\n';
             } else {
-                std::cout << "读取失败（对象不存在、不支持 CoE 或超时）\n";
+                auto coe = controller.bus().pop_coe_errors();
+                while (!coe.empty() && (coe.back() == '\n' || coe.back() == '\r' || coe.back() == ' ')) {
+                    coe.pop_back();
+                }
+                if (!coe.empty()) {
+                    std::cout << "读取失败（" << coe << "）\n";
+                } else {
+                    std::cout << "读取失败（对象不存在、不支持 CoE 或超时）\n";
+                }
                 all_ok = false;
             }
         }
