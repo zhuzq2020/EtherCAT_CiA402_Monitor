@@ -42,20 +42,52 @@ ctest --test-dir build --output-on-failure
 
 | 命令 | 功能 | 示例 |
 | --- | --- | --- |
-| `status` | 扫描总线拓扑、厂商、型号、CiA-402 状态、故障码与位置（`--detail` 显示详情） | `status` / `status --detail` |
+| `status` | 后台服务运行时读取实时快照，否则扫描总线拓扑、厂商、型号、CiA-402 状态、故障码与位置（`--detail` 显示详情） | `status` / `status --detail` |
+| `read-pos` | 读取编码器位置，默认全部伺服轴，有后台服务时读取实时快照 | `read-pos --axis S2,S3` / `read-pos --all` |
+| `clear-fault` | 对指定轴清除 CiA-402 故障并回读确认 | `clear-fault --axis S2,S3` / `clear-fault --all` |
+| `zero-torque` | 同川扭矩传感器清零，需要显式确认 | `zero-torque --axis S2 --confirm` / `zero-torque --all --confirm` |
 | `monitor` | 进入 OP 进行只读 PDO 实时遥测（电机保持去使能/抱闸，含法奥 `0x3013` 扭矩传感器 mV；`0`=持续至 Ctrl+C） | `monitor 5000` / `monitor 0` |
-| `enable` | 平滑使能并闭环保位，到期或按 Ctrl+C 后自动平稳失能（支持单轴/多轴/`0`/`--all`；`0`ms=持续至 Ctrl+C） | `enable J7 3000` / `enable J1,J2 0` / `enable --all 3000` |
-| `disable` | 安全失能指定轴或全部轴并保持 `PRE-OP`（默认 `--all`） | `disable` / `disable J7` / `disable --all` |
+| `enable` | 无后台服务时平滑使能并闭环保位，到期或按 Ctrl+C 后自动平稳失能（支持单轴/多轴/`0`/`--all`；`0`ms=持续至 Ctrl+C） | `enable J7 3000` / `enable J1,J2 0` / `enable --all 3000` |
+| `disable` | 无后台服务时安全失能指定轴或全部轴并保持 `PRE-OP`（默认 `--all`） | `disable` / `disable J7` / `disable --all` |
 | `read-sdo` | 读取指定 CoE SDO 对象（默认全部从站，subindex 默认 0） | `read-sdo --axis J1 --index 0x6064` |
 | `write-sdo` | 写入指定 CoE SDO 对象（需 `--confirm`） | `write-sdo --axis S2 --index 0x6060 --type i8 --value 8 --confirm` |
 | `set-zero` | 标定当前位置为编码器零点（支持法奥/同川/意优，需 `--confirm`） | `set-zero --axis D18 --confirm` / `--all --confirm` |
-| `jog` | 单轴相对平滑点动并保持终点 | `jog J7 5.0 3000` 或 `jog --axis J7 --deg 5.0 --ms 3000` |
+| `jog` | 单轴相对平滑点动并保持终点 | `jog J7 5.0 3000` 或 `jog --axis J7 --deg 5.0 --ms 3000` / `jog --axis J7 --delta_deg 5 --speed_rpm 0.5` / `jog --axis J7 --delta_count -1000 --ms 3000` |
 | `jog-abs` | 单轴平滑点动到绝对物理角度并保持终点 | `jog-abs J4 90.0 8000` 或 `jog --axis J4 --deg 90 --abs` |
 | `zero` | 单轴从当前位置平滑运动归零 `0.000°` | `zero J7 5000` |
+| `rpc` | 启动标准输入/输出 SOEM RPC 会话，供流程脚本调用 | `rpc` |
 
 ---
 
-## 4. Python 流程脚本使用指南 (`scripts/`)
+前台 `jog` 保留位置参数和 `--deg` 用法。相对点动也接受 `--delta_deg` 或 `--delta_count`，每次只能指定一种位移。计数必须为非零 int32 整数，`--speed_rpm` 接受 0.05 至 2 RPM，不能与 `--ms` 或位置时长参数同时使用。
+
+## 4. 后台 PDO 服务
+
+| 命令 | 功能 |
+| --- | --- |
+| `start-pdo` | 启动同一网口的常驻 PDO 服务，首次启动时各轴保持失能，重复启动复用服务 |
+| `enable [--pdo] --axis S2,S3` | 持续使能指定轴并保位 |
+| `jog-enabled --axis S2,S3 --delta_deg 1,-0.5 --speed_rpm 0.3` | 已使能轴同步相对点动，完成后保持使能 |
+| `move-zero --axis S2,S3 --speed_rpm 0.3` | 已使能轴运动至绝对编码器零点 |
+| `disable [--pdo] --axis S2,S3` | 选择性失能并保留服务 |
+| `disable [--pdo] --all` / `stop-pdo` | 失能全部轴、停止服务并释放网口 |
+
+服务运行期间，同一网口的 `enable`、`disable`、`status` 与 `read-pos` 自动通过本地 Unix socket 访问服务。给 `enable` 或 `disable` 加 `--pdo` 会强制使用后台模式，服务未启动时提示先运行 `start-pdo`。后台使能持续到失能或停止服务，定时使能需在停止服务后运行。
+
+`jog-enabled` 支持 `--delta_deg` 或 `--delta_count`，可用单值广播或按轴顺序给出逗号分隔的位移列表。所有目标轴都需已使能。后台点动及归零默认使用 0.5 RPM，可指定 0.05 至 2 RPM。
+
+```bash
+./build/arm_maint -i eno0 start-pdo
+./build/arm_maint -i eno0 enable --pdo --axis S2,S3
+./build/arm_maint -i eno0 jog-enabled --axis S2,S3 --delta_deg 1,-0.5 --speed_rpm 0.3
+./build/arm_maint -i eno0 status
+./build/arm_maint -i eno0 read-pos --axis S2,S3
+./build/arm_maint -i eno0 move-zero --axis S2,S3
+./build/arm_maint -i eno0 disable --axis S2,S3
+./build/arm_maint -i eno0 stop-pdo
+```
+
+## 5. Python 流程脚本使用指南 (`scripts/`)
 
 ```bash
 # 多姿态同步平滑轨迹控制（法奥 / 同川 / 意优，无需重编译 C++）

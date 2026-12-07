@@ -75,6 +75,9 @@ public:
     bool run_enable(const std::vector<int>& target_slaves, int duration_ms = 3000);
     // Ensure target servo axes are safely disabled (Controlword=0x0000 in PRE-OP)
     bool run_disable(const std::vector<int>& target_slaves);
+    bool run_zero_torque(const std::vector<int>& slaves);
+    bool run_clear_fault(const std::vector<int>& slaves);
+    bool run_read_pos(const std::vector<int>& slaves);
 
     // Reusable Real-Time Motion Session API (OP + 2ms PDO + smooth enable + hold)
     bool open_motion(const std::vector<int>& enable_slaves, std::string& error);
@@ -91,7 +94,9 @@ public:
     void close_motion();
 
     // Convenience Self-Contained Single-Axis Commands
-    bool run_jog(int target_slave, double delta_deg, int duration_ms = 3000);
+    bool run_jog(int target_slave, double delta_deg, int duration_ms = 3000, double speed_rpm = 0);
+    bool run_jog_counts(int target_slave, std::int32_t delta_counts, int duration_ms = 3000,
+                        double speed_rpm = 0);
     bool run_jog_abs(int target_slave, double abs_deg, int duration_ms = 4000);
     bool run_zero(int target_slave, int duration_ms = 5000);
 
@@ -109,8 +114,13 @@ private:
                               const BusDiagnostics& diag,
                               const char* phase,
                               std::string& error);
-    bool run_single_axis_jog(int target_slave, double target_deg, bool is_relative,
-                             int duration_ms, const std::string& title);
+    bool run_single_axis_jog(int target_slave, double value, bool is_relative,
+                             int duration_ms, const std::string& title,
+                             bool in_counts = false, double speed_rpm = 0);
+    bool move_axes_to_counts(const std::vector<int>& target_slaves,
+                             const std::vector<std::int32_t>& start_counts,
+                             const std::vector<std::int32_t>& target_counts,
+                             int move_ms, std::string& error, bool print_progress);
 
     SoemBus bus_;
     std::vector<AxisStatus> axes_;

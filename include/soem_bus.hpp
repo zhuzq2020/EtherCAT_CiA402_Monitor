@@ -164,12 +164,18 @@ public:
     // Discover PDO mapping offsets from 0x1C12 (Rx) and 0x1C13 (Tx)
     bool discover_pdo_layout(int slave, PdoAxisLayout& layout);
 
-    // Enter cyclic OP mode for selected slaves (empty = all eligible servos).
-    // Starts the 2ms real-time PDO worker thread, confirms CSP mode, and clears pre-existing faults.
+    enum class PdoMode { Foreground, Persistent };
+    // Foreground mode uses the cyclic worker and resets pre-existing CiA-402 faults.
+    // Persistent mode lets the caller drive the cycles and keeps all axes in Shutdown.
     bool enter_operational(const std::vector<int>& active_slaves,
                            const std::vector<bool>& fixed_csp_flags,
-                           std::string& error);
+                           std::string& error, PdoMode mode = PdoMode::Foreground);
     void shutdown_operational();
+
+    // Caller-driven PDO exchange for the persistent service (no worker thread).
+    bool exchange_persistent(const std::vector<PdoAxisCmd>& cmds,
+                             std::vector<PdoAxisFeedback>& feedback, BusDiagnostics& diag);
+    bool shutdown_persistent();
 
     // Real-time cyclic command / feedback interface (1-based slave indices)
     void set_axis_cmd(int slave, std::uint16_t cw, std::int32_t target_pos, bool hold_actual = false);

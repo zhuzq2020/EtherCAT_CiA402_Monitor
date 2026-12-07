@@ -53,6 +53,12 @@ int main() {
         auto ey_caps = inspect_drive_capabilities(dummy_bus, 1, kEyouVendorId, 2, "");
         check(!ey_caps.fixed_csp_mode && ey_caps.supports_set_zero, "Eyou capabilities");
 
+        const auto generic_caps = inspect_drive_capabilities(dummy_bus, 1, 0, 2, "");
+        check(tc_caps.supports_zero_torque, "Tongchuan supports sensor zeroing");
+        check(!ey_caps.supports_zero_torque, "Eyou does not support sensor zeroing");
+        check(!f_caps.supports_zero_torque, "Fairino does not support sensor zeroing");
+        check(!generic_caps.supports_zero_torque, "Generic drives do not support sensor zeroing");
+
         // Profile loader checks
         const auto* faao_prof = get_vendor_profile(kFairinoVendorId);
         check(faao_prof != nullptr && faao_prof->supports_set_zero && faao_prof->fixed_csp_mode, "Fairino profile loaded");

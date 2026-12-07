@@ -132,7 +132,7 @@ def main() -> int:
                     print(f"[EEPROM] 法奥 0x2021 通信参数读取失败 (不影响 SII 写入): {exc}")
 
             eyou_unlocked = False
-            eeprom_acquired = False
+            eeprom_acquire_attempted = False
             try:
                 if vendor == EYOU_VENDOR_ID:
                     if not (s_info["mbx_proto"] & 0x04):
@@ -141,8 +141,8 @@ def main() -> int:
                     eyou_unlocked = True
                     rpc.write_sdo(args.slave, SDO_EYOU_EEPROM_UNLOCK, 0, bytes([1]))
 
+                eeprom_acquire_attempted = True
                 rpc.eeprom_acquire(args.slave)
-                eeprom_acquired = True
 
                 words = rpc.eeprom_read_words(args.slave, 0, SII_HEADER_WORDS)
                 if words_u32(words, ECT_SII_MANUF) != vendor or words_u32(words, ECT_SII_ID) != product:
@@ -152,72 +152,87 @@ def main() -> int:
                     print("[失败] 原始 SII 配置 CRC 不匹配，拒绝写入", file=sys.stderr)
                     return 1
                 if words[SII_ALIAS_WORD] == args.alias:
-                    print(
+                    success_message = (
                         f"[成功] EEPROM Alias 已为目标值 ({args.alias}) 且 CRC 正确，未执行写入；"
                         f"当前 ESC Alias={esc_alias}"
                     )
-                    return 0
+                else:
+                    print(f"[EEPROM] Alias 修改: EEPROM={words[SII_ALIAS_WORD]} -> {args.alias}，ESC Alias={esc_alias}")
+                    total_bytes = (words[SII_SIZE_WORD] + 1) * 128
+                    if total_bytes < SII_HEADER_WORDS * 2 or total_bytes > MAX_SII_BYTES:
+                        print("[失败] SII EEPROM 声明容量无效，拒绝写入", file=sys.stderr)
+                        return 1
+                    total_words = total_bytes // 2
+                    pos = SII_HEADER_WORDS
+                    while pos < total_words:
+                        chunk = min(256, total_words - pos)
+                        words.extend(rpc.eeprom_read_words(args.slave, pos, chunk))
+                        pos += chunk
 
-                print(f"[EEPROM] Alias 修改: EEPROM={words[SII_ALIAS_WORD]} -> {args.alias}，ESC Alias={esc_alias}")
-                total_bytes = (words[SII_SIZE_WORD] + 1) * 128
-                if total_bytes < SII_HEADER_WORDS * 2 or total_bytes > MAX_SII_BYTES:
-                    print("[失败] SII EEPROM 声明容量无效，拒绝写入", file=sys.stderr)
-                    return 1
-                total_words = total_bytes // 2
-                pos = SII_HEADER_WORDS
-                while pos < total_words:
-                    chunk = min(256, total_words - pos)
-                    words.extend(rpc.eeprom_read_words(args.slave, pos, chunk))
-                    pos += chunk
+                    write_bytes_exclusive(args.backup, words_to_bytes(words))
+                    print(f"[EEPROM] 完整写前备份已保存: {args.backup} ({total_bytes} bytes)")
 
-                write_bytes_exclusive(args.backup, words_to_bytes(words))
-                print(f"[EEPROM] 完整写前备份已保存: {args.backup} ({total_bytes} bytes)")
+                    # Re-probe configuration words 0..7 before first write
+                    if rpc.eeprom_read_words(args.slave, 0, 8) != words[:8]:
+                        print("[失败] 备份后 SII 配置区发生变化，未执行写入", file=sys.stderr)
+                        return 1
 
-                # Re-probe configuration words 0..7 before first write
-                if rpc.eeprom_read_words(args.slave, 0, 8) != words[:8]:
-                    print("[失败] 备份后 SII 配置区发生变化，未执行写入", file=sys.stderr)
-                    return 1
+                    before = list(words)
+                    header = list(words[:8])
+                    header[SII_ALIAS_WORD] = args.alias
+                    header[7] = (header[7] & 0xFF00) | sii_crc(header)
 
-                before = list(words)
-                header = list(words[:8])
-                header[SII_ALIAS_WORD] = args.alias
-                header[7] = (header[7] & 0xFF00) | sii_crc(header)
+                    print(f"[WARN] 即将为物理从站 {args.slave} 写入 EEPROM Alias {args.alias}，写入期间请勿断电。")
+                    def save_after_image():
+                        after = []
+                        for pos in range(0, total_words, 256):
+                            after.extend(rpc.eeprom_read_words(args.slave, pos, min(256, total_words - pos)))
+                        write_bytes_exclusive(after_path, words_to_bytes(after))
+                        return after
 
-                print(f"[WARN] 即将为物理从站 {args.slave} 写入 EEPROM Alias {args.alias}，写入期间请勿断电。")
-                rpc.eeprom_write_header(args.slave, header)
+                    try:
+                        rpc.eeprom_write_header(args.slave, header)
+                    except (RpcError, OSError):
+                        try:
+                            save_after_image()
+                            print(f"[EEPROM] 写入未确认，诊断镜像已保存: {after_path}", file=sys.stderr)
+                        except (RpcError, OSError) as exc:
+                            print(f"[错误] 保存写后诊断镜像失败: {exc}", file=sys.stderr)
+                        raise
 
-                after: list = []
-                pos = 0
-                while pos < total_words:
-                    chunk = min(256, total_words - pos)
-                    after.extend(rpc.eeprom_read_words(args.slave, pos, chunk))
-                    pos += chunk
+                    after = save_after_image()
+                    print(f"[EEPROM] 完整写后镜像已保存: {after_path} ({total_bytes} bytes)")
 
-                write_bytes_exclusive(after_path, words_to_bytes(after))
-                print(f"[EEPROM] 完整写后镜像已保存: {after_path} ({total_bytes} bytes)")
+                    ok, verify_err = verify_alias_image(before, after, args.alias)
+                    if not ok:
+                        print(f"[失败] {verify_err}；原备份={args.backup}，写后镜像={after_path}", file=sys.stderr)
+                        return 1
 
-                ok, verify_err = verify_alias_image(before, after, args.alias)
-                if not ok:
-                    print(f"[失败] {verify_err}；原备份={args.backup}，写后镜像={after_path}", file=sys.stderr)
-                    return 1
-
-                print(
-                    f"[成功] EEPROM Alias 和 CRC 写入成功，完整镜像校验通过！\n"
-                    f"       备份={args.backup}；写后镜像={after_path}。\n"
-                    f"       请安全重新上电后运行 scripts/read_alias.py 和 arm_maint status 验证 ESC Alias。"
-                )
-                return 0
+                    success_message = (
+                        f"[成功] EEPROM Alias 和 CRC 写入成功，完整镜像校验通过！\n"
+                        f"       备份={args.backup}；写后镜像={after_path}。\n"
+                        f"       请安全重新上电后运行 scripts/read_alias.py 和 arm_maint status 验证 ESC Alias。"
+                    )
             finally:
-                if eeprom_acquired:
+                cleanup_failed = False
+                if eeprom_acquire_attempted:
                     try:
                         rpc.eeprom_restore(args.slave)
                     except Exception as exc:
+                        cleanup_failed = True
                         print(f"[错误] 恢复 EEPROM 控制权失败: {exc}", file=sys.stderr)
                 if eyou_unlocked:
                     try:
                         rpc.write_sdo(args.slave, SDO_EYOU_EEPROM_UNLOCK, 0, bytes([0]))
                     except Exception as exc:
+                        cleanup_failed = True
                         print(f"[错误] 关闭意优 EEPROM 写权限失败: {exc}", file=sys.stderr)
+                if cleanup_failed:
+                    # Preserve a write/read failure already being propagated.
+                    if sys.exc_info()[0] is None:
+                        raise RpcError("EEPROM 清理失败")
+            print(success_message)
+            return 0
     except (RpcError, OSError) as exc:
         print(f"[失败] {exc}", file=sys.stderr)
         return 1

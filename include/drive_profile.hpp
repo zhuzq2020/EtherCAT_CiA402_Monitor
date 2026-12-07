@@ -20,6 +20,8 @@ constexpr std::uint32_t kFairinoAxleProductCode = 0x00000004U;
 // Tongchuan Vendor SDOs
 constexpr std::uint16_t SDO_TC_ECAT_ALARM       = 0x302DU; // Pr0.45 ECAT alarm
 constexpr std::uint16_t SDO_TC_SET_ZERO         = 0x3801U; // Pr8.01: 5 = encoder zero
+constexpr std::uint16_t SDO_TC_ZERO_TORQUE      = SDO_TC_SET_ZERO;
+constexpr std::uint16_t TC_ZERO_TORQUE_COMMAND  = 10U;
 constexpr std::uint16_t SDO_TC_CLOSED_LOOP_TYPE = 0x3D00U; // PrD.00 (0: motor, 1: output)
 constexpr std::uint16_t SDO_TC_OUTPUT_RES_DIV4  = 0x3D04U; // PrD.04
 constexpr std::uint16_t SDO_TC_GEAR_RATIO       = 0x3D06U; // PrD.06 (e.g., 101/81/51)
@@ -42,6 +44,7 @@ struct DriveCapabilities {
     std::string model_name;
     bool fixed_csp_mode{false};    // Fairino uses fixed CSP(8); skip 0x6060/0x6061 handshake
     bool supports_set_zero{false}; // Hardware encoder zeroing
+    bool supports_zero_torque{false};
 };
 
 struct AxisProfileDef {
@@ -87,5 +90,7 @@ double resolve_counts_per_rev(SoemBus& bus, int slave, std::uint32_t vendor_id);
 
 // Vendor-specific encoder zero calibration (slave must be disabled)
 bool drive_set_zero(SoemBus& bus, int slave, std::string& detail);
+bool check_drive_zero_torque(SoemBus& bus, int slave, std::string& detail);
+bool drive_zero_torque(SoemBus& bus, int slave, std::string& detail);
 
 } // namespace robot_maint

@@ -4,6 +4,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from typing import Dict, List, Optional
@@ -12,6 +13,15 @@ from typing import Dict, List, Optional
 DEFAULT_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "arm_maint"
 )
+
+
+def parse_slave(text: str) -> int:
+    if not re.fullmatch(r"(?:[0-9]+|0[xX][0-9a-fA-F]+)", text):
+        raise ValueError("从站必须为十进制或 0x 十六进制整数")
+    slave = int(text, 16 if text.lower().startswith("0x") else 10)
+    if not 1 <= slave <= 65535:
+        raise ValueError("从站范围为 1..65535")
+    return slave
 
 
 def needs_sudo(binary_path: str) -> bool:
@@ -52,28 +62,48 @@ class SoemRpc:
             text=True,
             bufsize=1,
         )
-        assert self.proc.stdout is not None
-        ready = self.proc.stdout.readline().strip()
-        if not ready.startswith("READY "):
-            raise RpcError(f"RPC 会话启动失败: {ready or '无响应'}")
+        try:
+            assert self.proc.stdout is not None
+            ready = self.proc.stdout.readline().strip()
+            if not re.fullmatch(r"READY [0-9]+", ready):
+                raise RpcError(f"RPC 会话启动失败: {ready or '无响应'}")
+        except BaseException as exc:
+            self._close(graceful=False)
+            if isinstance(exc, ValueError):
+                raise RpcError("RPC 握手解码失败") from exc
+            raise
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        if self.proc is None:
+        self._close(graceful=True)
+
+    def _close(self, *, graceful: bool) -> None:
+        proc = self.proc
+        if proc is None:
             return
         try:
-            if self.proc.poll() is None and self.proc.stdin is not None:
-                self.proc.stdin.write("quit\n")
-                self.proc.stdin.flush()
-                self.proc.wait(timeout=5)
-        except Exception:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=3)
-            except Exception:
-                self.proc.kill()
+            if graceful and proc.poll() is None and proc.stdin is not None:
+                try:
+                    proc.stdin.write("quit\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
         finally:
             self.proc = None
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
     def _call(self, command: str) -> str:
         if self.proc is None or self.proc.stdin is None or self.proc.stdout is None:
@@ -92,14 +122,20 @@ class SoemRpc:
             raise RpcError(reply[4:])
         raise RpcError(f"协议响应异常: {reply}")
 
+    def _decode(self, command, decoder):
+        try:
+            return decoder(self._call(command))
+        except ValueError as exc:
+            raise RpcError(f"RPC 响应解码失败 ({command}): {exc}") from exc
+
     def slaves(self) -> List[Dict]:
-        return json.loads(self._call("slaves"))
+        return self._decode("slaves", json.loads)
 
     def read_sdo(self, slave: int, index: int, subindex: int = 0, timeout_us: Optional[int] = None) -> bytes:
         cmd = f"read-sdo {slave} 0x{index:04x} 0x{subindex:02x}"
         if timeout_us is not None:
             cmd += f" {timeout_us}"
-        return bytes.fromhex(self._call(cmd))
+        return self._decode(cmd, bytes.fromhex)
 
     def write_sdo(
         self,
@@ -115,24 +151,33 @@ class SoemRpc:
             cmd += f" {timeout_us}"
         self._call(cmd)
 
-    def read_sdo_int(self, slave: int, index: int, subindex: int = 0, signed: bool = False) -> int:
+    def read_sdo_int(
+        self, slave: int, index: int, subindex: int = 0, signed: bool = False,
+        *, width: Optional[int] = None,
+    ) -> int:
         raw = self.read_sdo(slave, index, subindex)
+        if width is not None and len(raw) != width:
+            raise RpcError(
+                f"从站 {slave} 0x{index:04x}:{subindex:02x} 返回 {len(raw)} 字节，预期 {width} 字节"
+            )
         return int.from_bytes(raw, "little", signed=signed)
 
     def read_esc(self, slave: int, reg: int, size: int) -> bytes:
-        return bytes.fromhex(self._call(f"read-esc {slave} 0x{reg:04x} {size}"))
+        return self._decode(f"read-esc {slave} 0x{reg:04x} {size}", bytes.fromhex)
 
     def write_esc(self, slave: int, reg: int, data: bytes) -> None:
         self._call(f"write-esc {slave} 0x{reg:04x} {data.hex()}")
 
     def eeprom_acquire(self, slave: int) -> Dict:
-        return json.loads(self._call(f"eeprom-acquire {slave}"))
+        return self._decode(f"eeprom-acquire {slave}", json.loads)
 
     def eeprom_restore(self, slave: int) -> None:
         self._call(f"eeprom-restore {slave}")
 
     def eeprom_read_words(self, slave: int, start_word: int, count: int) -> List[int]:
-        raw = bytes.fromhex(self._call(f"eeprom-read {slave} {start_word} {count}"))
+        raw = self._decode(f"eeprom-read {slave} {start_word} {count}", bytes.fromhex)
+        if len(raw) != 2 * count:
+            raise RpcError(f"EEPROM 读取返回 {len(raw)} 字节，预期 {2 * count} 字节")
         return [int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2)]
 
     def eeprom_write_header(self, slave: int, words_8: List[int]) -> None:
@@ -144,7 +189,7 @@ class SoemRpc:
     # Real-time PDO motion session primitives
     def motion_open(self, axes_csv: str = "") -> List[int]:
         cmd = f"motion-open {axes_csv}".strip()
-        return json.loads(self._call(cmd))
+        return self._decode(cmd, json.loads)
 
     def motion_move(self, move_ms: int, target_degs: List[float]) -> None:
         deg_csv = ",".join(f"{d:.6f}" for d in target_degs)
@@ -154,7 +199,7 @@ class SoemRpc:
         self._call(f"motion-hold {int(hold_ms)}")
 
     def motion_status(self) -> Dict:
-        return json.loads(self._call("motion-status"))
+        return self._decode("motion-status", json.loads)
 
     def motion_close(self) -> None:
         self._call("motion-close")

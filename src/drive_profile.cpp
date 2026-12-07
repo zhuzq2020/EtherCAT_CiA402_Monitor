@@ -305,6 +305,7 @@ DriveCapabilities inspect_drive_capabilities(SoemBus&, int slave,
                                              const std::string& dev_name) {
     DriveCapabilities caps;
     caps.vendor = classify_vendor(vendor_id);
+    caps.supports_zero_torque = vendor_id == kTongchuanVendorId;
     caps.vendor_name = vendor_id_to_name(vendor_id);
 
     if (vendor_id == kFairinoVendorId && product_code == kFairinoAxleProductCode) {
@@ -422,6 +423,43 @@ double resolve_counts_per_rev(SoemBus& bus, int slave, std::uint32_t vendor_id) 
         gear = static_cast<double>(gear_num) / static_cast<double>(gear_den);
     }
     return static_cast<double>(units) * gear;
+}
+
+bool check_drive_zero_torque(SoemBus& bus, int slave, std::string& detail) {
+    if (!bus.is_initialized() || slave < 1 || slave > bus.slave_count()) {
+        detail = "从站索引超出范围";
+        return false;
+    }
+    if (bus.slave_vendor_id(slave) != kTongchuanVendorId) {
+        detail = "此驱动不支持同川扭矩清零";
+        return false;
+    }
+    bus.refresh_states();
+    if (bus.is_operational() || bus.raw_slave(slave).state != EC_STATE_PRE_OP) {
+        detail = "扭矩清零要求从站处于 PRE-OP";
+        return false;
+    }
+    std::uint16_t status = 0;
+    if (!bus.read_sdo(slave, SDO_STATUS_WORD, 0, status)) {
+        detail = "读取 0x6041:00 失败，无法确认失能";
+        return false;
+    }
+    if ((status & 0x0004U) != 0) {
+        detail = "从站已使能，拒绝扭矩清零";
+        return false;
+    }
+    detail.clear();
+    return true;
+}
+
+bool drive_zero_torque(SoemBus& bus, int slave, std::string& detail) {
+    if (!check_drive_zero_torque(bus, slave, detail)) return false;
+    if (!bus.write_sdo(slave, SDO_TC_ZERO_TORQUE, 0, TC_ZERO_TORQUE_COMMAND)) {
+        detail = "写入 0x3801:00 = 10 失败";
+        return false;
+    }
+    detail = "驱动已应答，请使用 read-sdo --index 0x303A 验证扭矩传感器反馈";
+    return true;
 }
 
 bool drive_set_zero(SoemBus& bus, int slave, std::string& detail) {

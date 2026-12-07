@@ -43,6 +43,9 @@ add_library(arm_soem_sdk STATIC
     src/pdo_exchange.cpp
     src/eeprom_access.cpp
     src/rpc_session.cpp
+    src/motion_control.cpp
+    src/persistent_bus.cpp
+    src/control_service.cpp
 )
 target_include_directories(arm_soem_sdk PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -96,8 +99,27 @@ if(BUILD_TESTING)
     target_compile_options(eeprom_access_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME eeprom_access COMMAND eeprom_access_test)
 
+    add_executable(jog_request_test tests/jog_request_test.cpp)
+    target_include_directories(jog_request_test PRIVATE include)
+    target_compile_options(jog_request_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    add_test(NAME jog_request COMMAND jog_request_test)
+
+    add_executable(motion_control_test tests/motion_control_test.cpp src/motion_control.cpp)
+    target_include_directories(motion_control_test PRIVATE include)
+    target_compile_options(motion_control_test PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME motion_control COMMAND motion_control_test)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_executable(control_lifecycle_mock tests/control_lifecycle_mock.cpp src/control_service.cpp)
+        target_link_libraries(control_lifecycle_mock PRIVATE arm_soem_sdk)
+        target_compile_options(control_lifecycle_mock PRIVATE -Wall -Wextra -Werror)
+        add_test(NAME control_lifecycle COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/control_lifecycle_test.py" "$<TARGET_FILE:control_lifecycle_mock>")
+        foreach(test_name IN ITEMS control_cli zero_torque_cli)
+            add_test(NAME ${test_name} COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/${test_name}_test.py" "$<TARGET_FILE:arm_maint>")
+        endforeach()
+        set_tests_properties(control_lifecycle control_cli zero_torque_cli PROPERTIES TIMEOUT 60)
         add_test(NAME python_workflows_cli COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/alias_cli_test.py" "$<TARGET_FILE:arm_maint>")
     endif()

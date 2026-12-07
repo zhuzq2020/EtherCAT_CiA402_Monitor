@@ -1,13 +1,17 @@
 #include "arm_controller.hpp"
 #include "cia402_defs.hpp"
+#include "control_service.hpp"
 #include "rpc_session.hpp"
 
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -37,7 +41,7 @@ bool parse_double(const std::string& text, double& out) {
     try {
         std::size_t end = 0;
         out = std::stod(text, &end);
-        return end == text.size();
+        return end == text.size() && std::isfinite(out);
     } catch (...) {
         return false;
     }
@@ -140,6 +144,9 @@ void show_help(const char* prog) {
               << "  -h, --help            显示本帮助信息\n\n"
               << "通用底层命令:\n"
               << "  status [--detail]     扫描总线拓扑、厂商、型号、CiA-402 状态、故障码与当前位置\n"
+              << "  read-pos [--axis A[,A] | --all]   读取编码器位置，默认全部伺服轴\n"
+              << "  clear-fault --axis A[,A] | --all  清除 CiA-402 故障并回读确认\n"
+              << "  zero-torque (--axis A | --all) --confirm  同川驱动扭矩传感器清零\n"
               << "  monitor [ms]          进入 OP 进行只读 PDO 实时遥测 (电机保持去使能；默认 5000ms，0=持续至 Ctrl+C)\n"
               << "  enable                平滑使能并闭环保位，到期或 Ctrl+C 自动平稳失能: enable <axis[,...]|0|--all> [ms]\n"
               << "  disable               安全失能指定轴或全部轴并保持 PRE-OP: disable [axis[,...]|0|--all]\n"
@@ -147,8 +154,17 @@ void show_help(const char* prog) {
               << "  write-sdo             写入 CoE 对象 (--axis A --index 0xHHHH --type u8|i8|u16|i16|u32|i32 --value V --confirm)\n"
               << "  set-zero              标定当前位置为编码器绝对零点 (法奥/同川/意优，需 --axis A | --all --confirm)\n"
               << "  jog                   单轴相对平滑点动并保持终点: jog <axis> <deg> [ms] 或 --axis A --deg D [--ms M] [--abs]\n"
+              << "                        jog --axis A (--delta_deg D | --delta_count C) [--speed_rpm R | --ms M]\n"
               << "  jog-abs               单轴绝对角度平滑点动并保持终点: jog-abs <axis> <abs_deg> [ms]\n"
               << "  zero                  单轴平滑运动归零 0.000°: zero <axis> [ms]\n\n"
+              << "  rpc                   启动供脚本使用的 SOEM RPC 会话\n\n"
+              << "后台 PDO 服务 (status 和 read-pos 自动读取实时反馈):\n"
+              << "  start-pdo             启动常驻 PDO 通信，全部轴保持失能\n"
+              << "  enable [--pdo] --axis A[,A]   后台持续使能并保位\n"
+              << "  jog-enabled --axis A[,A] (--delta_deg D[,D] | --delta_count C[,C]) [--speed_rpm R]\n"
+              << "  move-zero --axis A[,A] [--speed_rpm R]   移动到绝对编码器零点\n"
+              << "  disable [--pdo] (--axis A[,A] | --all)   选择性失能，--all 同时停止服务\n"
+              << "  stop-pdo              失能全部轴并停止 PDO 服务\n\n"
               << "Python 流程脚本 (位于 scripts/):\n"
               << "  scripts/pose_control.py   多姿态同步平滑轨迹控制 (法奥/同川/意优)\n"
               << "  scripts/backup_sii.py     EEPROM 完整 SII 备份\n"
@@ -164,6 +180,9 @@ int main(int argc, char** argv) {
         show_help(argv[0]);
         return 1;
     }
+
+    int control_exit = 1;
+    if (robot_maint::handle_control_cli(argc, argv, control_exit)) return control_exit;
 
     std::signal(SIGINT, sigint_handler);
     std::signal(SIGTERM, sigint_handler);
@@ -181,6 +200,10 @@ int main(int argc, char** argv) {
 
     double jog_deg = 1.0;
     bool has_jog_deg = false;
+    bool relative_jog_option = false;
+    bool has_jog_counts = false;
+    std::int32_t jog_counts = 0;
+    double jog_speed_rpm = 0;
     int jog_ms = -1;
 
     unsigned sdo_index = 0;
@@ -200,11 +223,14 @@ int main(int argc, char** argv) {
         } else if (arg == "--axis") {
             if (++i >= argc) { std::cerr << "[错误] --axis 缺少参数。\n"; return 1; }
             target_axis = argv[i];
-            std::istringstream ss(argv[i]);
-            std::string tok;
-            while (std::getline(ss, tok, ',')) {
-                if (!tok.empty()) target_axes.push_back(tok);
+            if (target_axis.empty() || target_axis.front() == ',' || target_axis.back() == ',' ||
+                target_axis.find(",,") != std::string::npos) {
+                std::cerr << "[错误] --axis 包含空目标轴。\n";
+                return 1;
             }
+            std::istringstream ss(target_axis);
+            std::string tok;
+            while (std::getline(ss, tok, ',')) target_axes.push_back(tok);
         } else if (arg == "--all") {
             all_axes = true;
         } else if (arg == "--confirm") {
@@ -213,12 +239,36 @@ int main(int argc, char** argv) {
             detailed = true;
         } else if (arg == "--abs") {
             jog_abs_flag = true;
-        } else if (arg == "--deg") {
-            if (++i >= argc || !parse_double(argv[i], jog_deg)) {
-                std::cerr << "[错误] --deg 必须是有效的数值。\n";
+        } else if (arg == "--deg" || arg == "--delta_deg") {
+            if (has_jog_deg || has_jog_counts || ++i >= argc || !parse_double(argv[i], jog_deg)) {
+                std::cerr << "[错误] " << arg << " 必须是有限角度，且仅可指定一种位移。\n";
                 return 1;
             }
             has_jog_deg = true;
+            relative_jog_option = arg == "--delta_deg";
+        } else if (arg == "--delta_count") {
+            if (has_jog_deg || has_jog_counts || ++i >= argc) {
+                std::cerr << "[错误] 仅可指定一种位移，--delta_count 需要 int32 计数。\n";
+                return 1;
+            }
+            try {
+                const std::string value = argv[i];
+                std::size_t end = 0;
+                const auto counts = std::stoll(value, &end);
+                if (end != value.size() || counts < std::numeric_limits<std::int32_t>::min() ||
+                    counts > std::numeric_limits<std::int32_t>::max()) throw std::out_of_range("int32");
+                jog_counts = static_cast<std::int32_t>(counts);
+            } catch (const std::exception&) {
+                std::cerr << "[错误] --delta_count 必须是有效 int32 计数。\n";
+                return 1;
+            }
+            has_jog_counts = true;
+        } else if (arg == "--speed_rpm") {
+            if (jog_speed_rpm != 0 || ++i >= argc || !parse_double(argv[i], jog_speed_rpm) ||
+                jog_speed_rpm < 0.05 || jog_speed_rpm > 2.0) {
+                std::cerr << "[错误] --speed_rpm 必须在 0.05..2 RPM 范围内且不可重复。\n";
+                return 1;
+            }
         } else if (arg == "--ms") {
             if (++i >= argc || !parse_nonneg_int(argv[i], jog_ms)) {
                 std::cerr << "[错误] --ms 必须是非负整数。\n";
@@ -254,8 +304,36 @@ int main(int argc, char** argv) {
     if (command != "status" && command != "monitor" && command != "enable" &&
         command != "disable" && command != "read-sdo" && command != "write-sdo" &&
         command != "set-zero" && command != "jog" && command != "jog-abs" &&
-        command != "zero" && command != "rpc") {
+        command != "zero" && command != "rpc" && command != "read-pos" &&
+        command != "clear-fault" && command != "zero-torque") {
         std::cerr << "[错误] 未知命令: " << command << "，请运行 --help 查看支持命令。\n";
+        return 1;
+    }
+
+    const bool maintenance_targets = command == "zero-torque" || command == "clear-fault" || command == "read-pos";
+    if (command == "zero-torque" && !confirmed) {
+        std::cerr << "[错误] zero-torque 需要 --confirm。\n";
+        return 1;
+    }
+    if (maintenance_targets) {
+        if ((all_axes && !target_axes.empty()) ||
+            (command != "read-pos" && !all_axes && target_axes.empty())) {
+            std::cerr << "[错误] " << command << " 必须且只能指定 --axis 或 --all。\n";
+            return 1;
+        }
+        if (!positional.empty() || (command == "zero-torque" && target_axes.size() > 1)) {
+            std::cerr << "[错误] 请通过 --axis 指定目标；zero-torque 的 --axis 仅接受单轴。\n";
+            return 1;
+        }
+        for (const auto& axis : target_axes) {
+            if (robot_maint::axis_name_to_slave(axis, 64) < 1) {
+                std::cerr << "[错误] 无效目标轴: " << axis << '\n';
+                return 1;
+            }
+        }
+    }
+    if (command != "jog" && (relative_jog_option || has_jog_counts || jog_speed_rpm != 0)) {
+        std::cerr << "[错误] --delta_deg、--delta_count 和 --speed_rpm 仅用于相对 jog。\n";
         return 1;
     }
 
@@ -389,7 +467,12 @@ int main(int argc, char** argv) {
             }
             target_axis = positional[pos_idx++];
         }
-        if (command != "zero" && !has_jog_deg) {
+        if (all_axes || target_axes.size() > 1 ||
+            (jog_abs_flag && (relative_jog_option || has_jog_counts || jog_speed_rpm != 0))) {
+            std::cerr << "[错误] 单轴点动仅接受一个目标；绝对点动不能使用相对位移或转速参数。\n";
+            return 1;
+        }
+        if (command != "zero" && !has_jog_deg && !has_jog_counts) {
             if (pos_idx < positional.size()) {
                 if (!parse_double(positional[pos_idx++], jog_deg)) {
                     std::cerr << "[错误] 无效的旋转角度: " << positional[pos_idx - 1] << '\n';
@@ -398,6 +481,15 @@ int main(int argc, char** argv) {
             } else {
                 jog_deg = jog_abs_flag ? 0.0 : 1.0;
             }
+        }
+        if (command == "jog" && !jog_abs_flag &&
+            (has_jog_counts ? jog_counts == 0 : jog_deg == 0)) {
+            std::cerr << "[错误] jog 位移必须非零。\n";
+            return 1;
+        }
+        if (jog_speed_rpm != 0 && (jog_ms >= 0 || pos_idx < positional.size())) {
+            std::cerr << "[错误] --speed_rpm 不能与 --ms 或位置时长参数同时指定。\n";
+            return 1;
         }
         if (jog_ms == 0) {
             std::cerr << "[错误] " << command << " 的 --ms 必须是正整数。\n";
@@ -410,8 +502,23 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             } else {
+                if ((relative_jog_option || has_jog_counts) && jog_speed_rpm == 0) {
+                    jog_speed_rpm = 0.5;
+                }
                 jog_ms = (command == "zero") ? 5000 : (jog_abs_flag ? 4000 : 3000);
             }
+        }
+        if (pos_idx < positional.size() || (command == "jog" && jog_ms > 120000)) {
+            std::cerr << "[错误] 点动参数过多或时长超过 120 秒。\n";
+            return 1;
+        }
+    }
+
+    if (command != "status" && command != "read-pos" && command != "enable" && command != "disable") {
+        std::string error;
+        if (!robot_maint::check_control_bus_available(iface, command, error)) {
+            std::cerr << "[错误] " << error << '\n';
+            return 1;
         }
     }
 
@@ -460,6 +567,22 @@ int main(int argc, char** argv) {
             return controller.run_enable(targets, enable_ms) ? 0 : 1;
         }
         return controller.run_disable(targets) ? 0 : 1;
+    }
+
+    if (maintenance_targets) {
+        std::vector<int> targets;
+        if (target_axes.empty()) {
+            targets = controller.eligible_servo_slaves();
+        } else {
+            std::string error;
+            if (!robot_maint::resolve_slave_axes(target_axes, total_slaves, targets, error)) {
+                std::cerr << "[错误] " << error << '\n';
+                return 1;
+            }
+        }
+        if (command == "zero-torque") return controller.run_zero_torque(targets) ? 0 : 1;
+        if (command == "clear-fault") return controller.run_clear_fault(targets) ? 0 : 1;
+        return controller.run_read_pos(targets) ? 0 : 1;
     }
 
     if (command == "read-sdo") {
@@ -533,5 +656,6 @@ int main(int argc, char** argv) {
     if (slave < 0) return 1;
     if (command == "zero") return controller.run_zero(slave, jog_ms) ? 0 : 1;
     if (jog_abs_flag) return controller.run_jog_abs(slave, jog_deg, jog_ms) ? 0 : 1;
-    return controller.run_jog(slave, jog_deg, jog_ms) ? 0 : 1;
+    if (has_jog_counts) return controller.run_jog_counts(slave, jog_counts, jog_ms, jog_speed_rpm) ? 0 : 1;
+    return controller.run_jog(slave, jog_deg, jog_ms, jog_speed_rpm) ? 0 : 1;
 }

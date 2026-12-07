@@ -1,10 +1,12 @@
 #include "arm_controller.hpp"
+#include "jog_request.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <thread>
 
@@ -645,6 +647,98 @@ bool ArmController::check_enabled_health(const std::vector<int>& slaves,
     return true;
 }
 
+bool ArmController::run_zero_torque(const std::vector<int>& slaves) {
+    bool ready = !slaves.empty();
+    for (int slave : slaves) {
+        std::string detail;
+        if (!check_drive_zero_torque(bus_, slave, detail)) {
+            std::cerr << "[失败] S" << slave << ' ' << detail << '\n';
+            ready = false;
+        }
+    }
+    if (!ready) {
+        std::cerr << "[失败] 扭矩清零预检未通过，未执行写入\n";
+        return false;
+    }
+    for (int slave : slaves) {
+        std::string detail;
+        if (!drive_zero_torque(bus_, slave, detail)) {
+            std::cerr << "[失败] S" << slave << ' ' << detail << '\n';
+            return false;
+        }
+        std::cout << "[成功] " << axes_[slave - 1].axis_name << ' ' << detail << '\n';
+    }
+    return true;
+}
+
+bool ArmController::run_clear_fault(const std::vector<int>& slaves) {
+    const auto clear_axis = [this](int slave) {
+        if (slave < 1 || slave > bus_.slave_count() || !axes_[slave - 1].is_servo) {
+            std::cerr << "[失败] S" << slave << " 不是受支持的伺服轴\n";
+            return false;
+        }
+        const auto& name = axes_[slave - 1].axis_name;
+        std::uint16_t status = 0;
+        if (!bus_.read_sdo(slave, SDO_STATUS_WORD, 0, status)) {
+            std::cerr << "[失败] " << name << " 读取 0x6041:00 失败\n";
+            return false;
+        }
+        if (!(status & SW_FAULT_BIT)) {
+            std::cout << "[成功] " << name << " 无故障\n";
+            return true;
+        }
+        const std::pair<std::uint16_t, int> steps[] = {
+            {CW_DISABLE_VOLTAGE, 10}, {CW_FAULT_RESET, 50}, {CW_SHUTDOWN, 20}
+        };
+        for (const auto& [command, wait_ms] : steps) {
+            if (!bus_.write_sdo(slave, SDO_CONTROL_WORD, 0, command)) {
+                std::cerr << "[失败] " << name << " 控制字 0x" << std::hex << command
+                          << std::dec << " 写入未应答\n";
+                // If the reset edge failed, still try to leave the drive in Shutdown.
+                if (command == CW_FAULT_RESET) bus_.write_sdo(slave, SDO_CONTROL_WORD, 0, CW_SHUTDOWN);
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+        }
+        const bool status_ok = bus_.read_sdo(slave, SDO_STATUS_WORD, 0, status);
+        std::uint16_t code = 0;
+        const bool code_ok = bus_.read_sdo(slave, SDO_ERROR_CODE, 0, code);
+        const std::string diagnostic = code_ok ? describe_error_code(code) : "读取 0x603F:00 失败";
+        if (!status_ok || (status & SW_FAULT_BIT)) {
+            std::cerr << "[失败] " << name << (status_ok ? " 故障仍存在" : " 清错后读取 0x6041:00 失败")
+                      << "；" << diagnostic << '\n';
+            return false;
+        }
+        std::cout << "[成功] " << name << " 故障已清除；" << diagnostic << '\n';
+        return true;
+    };
+    bool ok = !slaves.empty();
+    if (slaves.empty()) std::cerr << "[失败] 没有可清错的伺服轴\n";
+    for (int slave : slaves) ok = clear_axis(slave) && ok;
+    return ok;
+}
+
+bool ArmController::run_read_pos(const std::vector<int>& slaves) {
+    bool ok = !slaves.empty();
+    if (slaves.empty()) std::cerr << "[失败] 没有可读取位置的伺服轴\n";
+    for (int slave : slaves) {
+        std::int32_t position = 0;
+        if (slave < 1 || slave > bus_.slave_count() || !axes_[slave - 1].is_servo ||
+            !bus_.read_sdo(slave, SDO_ACTUAL_POSITION, 0, position)) {
+            std::cerr << "[失败] S" << slave << " 读取实际位置 0x6064:00 失败\n";
+            ok = false;
+            continue;
+        }
+        const auto& axis = axes_[slave - 1];
+        std::cout << axis.axis_name << " counts=" << position;
+        if (std::isfinite(axis.counts_per_deg) && axis.counts_per_deg > 0) {
+            std::cout << " deg=" << static_cast<double>(position) / axis.counts_per_deg;
+        }
+        std::cout << '\n';
+    }
+    return ok;
+}
+
 bool ArmController::open_motion(const std::vector<int>& enable_slaves_in, std::string& error) {
     error.clear();
     if (!bus_.is_initialized() && !init_bus()) {
@@ -704,14 +798,28 @@ bool ArmController::move_axes_to(const std::vector<int>& target_slaves,
         return false;
     }
 
-    std::vector<std::int32_t> start_pulses(bus_.slave_count() + 1, 0);
-    std::vector<std::int32_t> target_pulses(bus_.slave_count() + 1, 0);
+    std::vector<std::int32_t> start_counts;
+    std::vector<std::int32_t> target_counts;
     for (std::size_t idx = 0; idx < target_slaves.size(); ++idx) {
-        const int s = target_slaves[idx];
-        start_pulses[s] = fb_snap[s].actual_position;
-        target_pulses[s] = static_cast<std::int32_t>(std::llround(target_deg[idx] * axes_[s - 1].counts_per_deg));
+        const int slave = target_slaves[idx];
+        const double counts = std::round(target_deg[idx] * axes_[slave - 1].counts_per_deg);
+        if (!std::isfinite(counts) || counts < std::numeric_limits<std::int32_t>::min() ||
+            counts > std::numeric_limits<std::int32_t>::max()) {
+            error = "目标位置超出 int32 范围";
+            return false;
+        }
+        start_counts.push_back(fb_snap[slave].actual_position);
+        target_counts.push_back(static_cast<std::int32_t>(counts));
     }
+    return move_axes_to_counts(target_slaves, start_counts, target_counts, move_ms, error, print_progress);
+}
 
+bool ArmController::move_axes_to_counts(const std::vector<int>& target_slaves,
+                                        const std::vector<std::int32_t>& start_counts,
+                                        const std::vector<std::int32_t>& target_counts,
+                                        int move_ms, std::string& error, bool print_progress) {
+    std::vector<PdoAxisFeedback> fb_snap;
+    BusDiagnostics diag;
     if (move_ms < 50) move_ms = 50;
 
     std::vector<PdoAxisCmd> cmds(bus_.slave_count() + 1);
@@ -730,12 +838,11 @@ bool ArmController::move_axes_to(const std::vector<int>& target_slaves,
         const double t = static_cast<double>(elapsed_ms) / static_cast<double>(move_ms);
         const double smooth = smoothstep5(t);
 
-        for (int s : target_slaves) {
-            const std::int64_t delta = static_cast<std::int64_t>(target_pulses[s]) -
-                                       static_cast<std::int64_t>(start_pulses[s]);
-            const std::int32_t cmd_pos = start_pulses[s] +
-                static_cast<std::int32_t>(std::llround(static_cast<double>(delta) * smooth));
-            cmds[s] = {CW_ENABLE_OPERATION, cmd_pos, false};
+        for (std::size_t i = 0; i < target_slaves.size(); ++i) {
+            const auto start = static_cast<std::int64_t>(start_counts[i]);
+            const auto delta = static_cast<std::int64_t>(target_counts[i]) - start;
+            const auto position = static_cast<std::int32_t>(start + std::llround(delta * smooth));
+            cmds[target_slaves[i]] = {CW_ENABLE_OPERATION, position, false};
         }
         bus_.set_all_cmds(cmds);
 
@@ -764,9 +871,10 @@ bool ArmController::move_axes_to(const std::vector<int>& target_slaves,
         return false;
     }
 
-    for (int s : target_slaves) {
-        held_targets_[s] = target_pulses[s];
-        cmds[s] = {CW_ENABLE_OPERATION, target_pulses[s], false};
+    for (std::size_t i = 0; i < target_slaves.size(); ++i) {
+        const int slave = target_slaves[i];
+        held_targets_[slave] = target_counts[i];
+        cmds[slave] = {CW_ENABLE_OPERATION, target_counts[i], false};
     }
     bus_.set_all_cmds(cmds);
     return true;
@@ -840,8 +948,9 @@ void ArmController::close_motion() {
     held_targets_.clear();
 }
 
-bool ArmController::run_single_axis_jog(int target_slave, double angle_deg, bool is_relative,
-                                        int duration_ms, const std::string& title) {
+bool ArmController::run_single_axis_jog(int target_slave, double value, bool is_relative,
+                                        int duration_ms, const std::string& title,
+                                        bool in_counts, double speed_rpm) {
     if (!bus_.is_initialized() && !init_bus()) return false;
     if (target_slave < 1 || target_slave > bus_.slave_count() || !axes_[target_slave - 1].is_servo) {
         std::cerr << "[错误] 目标从站 " << target_slave << " 无效或不是受支持的 CiA-402 伺服轴。\n";
@@ -849,6 +958,55 @@ bool ArmController::run_single_axis_jog(int target_slave, double angle_deg, bool
     }
 
     const AxisStatus& target = axes_[target_slave - 1];
+    const double ratio = target.counts_per_deg;
+    const double counts = std::round(in_counts ? value : value * ratio);
+    if (!std::isfinite(ratio) || ratio <= 0 || !std::isfinite(counts) ||
+        counts < std::numeric_limits<std::int32_t>::min() || counts > std::numeric_limits<std::int32_t>::max() ||
+        (is_relative && counts == 0)) {
+        std::cerr << "[错误] 换算后位移为零、超出 int32 范围或换算比例无效\n";
+        return false;
+    }
+    const auto requested = static_cast<std::int64_t>(counts);
+    if (is_relative && (duration_ms <= 0 || duration_ms > 120000)) {
+        std::cerr << "[错误] 点动时长必须为正且不超过 120 秒\n";
+        return false;
+    }
+    int move_ms = std::max(1000, static_cast<int>(static_cast<std::int64_t>(duration_ms) * 4 / 5));
+    if (speed_rpm != 0) {
+        if (!std::isfinite(speed_rpm) || speed_rpm < 0.05 || speed_rpm > 2.0) {
+            std::cerr << "[错误] 转速范围 0.05..2 RPM\n";
+            return false;
+        }
+        const double seconds = peak_limited_move_seconds(requested, target.counts_per_rev, speed_rpm);
+        if (seconds > 120) {
+            std::cerr << "[错误] 运动时长超过 120 秒\n";
+            return false;
+        }
+        move_ms = static_cast<int>(std::ceil(seconds * 1000));
+    }
+    const int hold_ms = speed_rpm != 0 ? 500 : std::max(500, duration_ms - move_ms);
+
+    const auto endpoint_fits = [](std::int64_t endpoint) {
+        return endpoint >= std::numeric_limits<std::int32_t>::min() &&
+               endpoint <= std::numeric_limits<std::int32_t>::max();
+    };
+    if (is_relative) {
+        std::uint16_t status = 0;
+        if (!bus_.read_sdo(target_slave, SDO_STATUS_WORD, 0, status) || (status & 0x0004U) != 0) {
+            std::cerr << "[错误] 无法确认目标轴已失能，请先失能再执行相对点动\n";
+            return false;
+        }
+        std::int32_t position = 0;
+        if (!bus_.read_sdo(target_slave, SDO_ACTUAL_POSITION, 0, position)) {
+            std::cerr << "[错误] 使能前读取实际位置 0x6064:00 失败\n";
+            return false;
+        }
+        if (!endpoint_fits(static_cast<std::int64_t>(position) + requested)) {
+            std::cerr << "[错误] 使能前检查发现目标位置超出 int32 范围\n";
+            return false;
+        }
+    }
+
     std::cout << "\n========================================================================================\n"
               << "  " << title << "\n"
               << "========================================================================================\n"
@@ -870,13 +1028,15 @@ bool ArmController::run_single_axis_jog(int target_slave, double angle_deg, bool
     }
     const double start_deg = fb_before[0].position_deg;
     const std::int32_t start_pulse = fb_before[0].position_counts;
-    const double target_deg = is_relative ? (start_deg + angle_deg) : angle_deg;
-    const std::int32_t target_pulse = static_cast<std::int32_t>(std::llround(target_deg * target.counts_per_deg));
-
-    const int move_ms = std::max(1000, duration_ms * 4 / 5);
-    const int hold_ms = std::max(500, duration_ms - move_ms);
-
-    bool ok = move_axes_to({target_slave}, {target_deg}, move_ms, err, true);
+    const auto end = is_relative ? static_cast<std::int64_t>(start_pulse) + requested : requested;
+    if (!endpoint_fits(end)) {
+        std::cerr << "[错误] 目标位置超出 int32 范围\n";
+        close_motion();
+        return false;
+    }
+    const auto target_pulse = static_cast<std::int32_t>(end);
+    const double target_deg = static_cast<double>(target_pulse) / ratio;
+    bool ok = move_axes_to_counts({target_slave}, {start_pulse}, {target_pulse}, move_ms, err, true);
     if (ok) ok = hold_motion(hold_ms, err);
     if (!ok && !err.empty()) {
         std::cerr << "[错误] " << err << '\n';
@@ -889,7 +1049,7 @@ bool ArmController::run_single_axis_jog(int target_slave, double angle_deg, bool
 
     const std::int32_t final_pulse = fb_after.empty() ? start_pulse : fb_after[0].position_counts;
     const double final_deg = static_cast<double>(final_pulse) / target.counts_per_deg;
-    const std::int32_t err_pulse = target_pulse - final_pulse;
+    const auto err_pulse = static_cast<std::int64_t>(target_pulse) - final_pulse;
     std::cout << "\n----------------------------------------------------------------------------------------\n"
               << "  起始位置: " << start_pulse << " (" << std::fixed << std::setprecision(4) << start_deg << "°)\n"
               << "  设定目标: " << target_pulse << " (" << target_deg << "°)\n"
@@ -900,9 +1060,15 @@ bool ArmController::run_single_axis_jog(int target_slave, double angle_deg, bool
     return ok;
 }
 
-bool ArmController::run_jog(int target_slave, double delta_deg, int duration_ms) {
+bool ArmController::run_jog(int target_slave, double delta_deg, int duration_ms, double speed_rpm) {
     return run_single_axis_jog(target_slave, delta_deg, true, duration_ms,
-                               "单轴相对平滑点动 (jog: 到达目标后保持)");
+                               "单轴相对平滑点动 (jog: 到达目标后保持)", false, speed_rpm);
+}
+
+bool ArmController::run_jog_counts(int target_slave, std::int32_t delta_counts, int duration_ms,
+                                   double speed_rpm) {
+    return run_single_axis_jog(target_slave, delta_counts, true, duration_ms,
+                               "单轴相对平滑点动 (jog: 到达目标后保持)", true, speed_rpm);
 }
 
 bool ArmController::run_jog_abs(int target_slave, double abs_deg, int duration_ms) {

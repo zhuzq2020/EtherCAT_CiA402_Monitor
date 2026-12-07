@@ -12,7 +12,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 from sii_utils import write_bytes_exclusive
-from soem_rpc import RpcError, SoemRpc
+from soem_rpc import RpcError, SoemRpc, parse_slave
 
 TONGCHUAN_VENDOR_ID = 0x00075500
 EC_STATE_PRE_OP = 0x02
@@ -38,8 +38,8 @@ def parse_slave_list(text: str) -> List[int]:
             parts = token.split("-")
             if len(parts) != 2:
                 raise ValueError(f"无效范围: {token}")
-            first, last = int(parts[0], 0), int(parts[1], 0)
-            if first < 1 or last < first or last > 65535:
+            first, last = parse_slave(parts[0]), parse_slave(parts[1])
+            if last < first:
                 raise ValueError(f"无效范围: {token}")
             for n in range(first, last + 1):
                 if n in seen:
@@ -47,8 +47,8 @@ def parse_slave_list(text: str) -> List[int]:
                 seen.add(n)
                 result.append(n)
         else:
-            n = int(token, 0)
-            if n < 1 or n > 65535 or n in seen:
+            n = parse_slave(token)
+            if n in seen:
                 raise ValueError(f"无效或重复从站: {token}")
             seen.add(n)
             result.append(n)
@@ -57,13 +57,13 @@ def parse_slave_list(text: str) -> List[int]:
 
 def inspect_slave_pdo(rpc: SoemRpc, slave: int) -> Tuple[bool, List[bool], str, str]:
     """Read and compare current PDO mapping against DESIRED_PDO. Returns (ok, matches, snapshot, detail)."""
-    vendor = rpc.read_sdo_int(slave, 0x1018, 1)
+    vendor = rpc.read_sdo_int(slave, 0x1018, 1, width=4)
     if vendor != TONGCHUAN_VENDOR_ID:
         return False, [False, False], "", f"仅支持同川 Vendor=0x75500；实际 Vendor=0x{vendor:x}"
-    product = rpc.read_sdo_int(slave, 0x1018, 2)
+    product = rpc.read_sdo_int(slave, 0x1018, 2, width=4)
 
     slaves = rpc.slaves()
-    status = rpc.read_sdo_int(slave, 0x6041, 0)
+    status = rpc.read_sdo_int(slave, 0x6041, 0, width=2)
     if slaves[slave - 1]["state"] != EC_STATE_PRE_OP or (status & 4):
         return False, [False, False], "", "要求 PREOP 且驱动未处于 Operation Enabled"
 
@@ -71,24 +71,24 @@ def inspect_slave_pdo(rpc: SoemRpc, slave: int) -> Tuple[bool, List[bool], str, 
     matches = [True, True]
 
     for side in range(2):
-        count = rpc.read_sdo_int(slave, ASSIGNMENTS[side], 0)
+        count = rpc.read_sdo_int(slave, ASSIGNMENTS[side], 0, width=1)
         matches[side] = (count == 1)
         lines.append(f"{ASSIGNMENTS[side]:x}:0 {count}")
         indices = []
         for n in range(1, count + 1):
-            idx = rpc.read_sdo_int(slave, ASSIGNMENTS[side], n)
+            idx = rpc.read_sdo_int(slave, ASSIGNMENTS[side], n, width=2)
             indices.append(idx)
             lines.append(f"{ASSIGNMENTS[side]:x}:{n} {idx:x}")
             matches[side] = matches[side] and (idx == MAPS[side])
         if MAPS[side] not in indices:
             indices.append(MAPS[side])
         for idx in indices:
-            entries = rpc.read_sdo_int(slave, idx, 0)
+            entries = rpc.read_sdo_int(slave, idx, 0, width=1)
             lines.append(f"{idx:x}:0 {entries}")
             if idx == MAPS[side]:
                 matches[side] = matches[side] and (entries == len(DESIRED_PDO[side]))
             for n in range(1, entries + 1):
-                val = rpc.read_sdo_int(slave, idx, n)
+                val = rpc.read_sdo_int(slave, idx, n, width=4)
                 lines.append(f"{idx:x}:{n} {val:x}")
                 if idx == MAPS[side]:
                     matches[side] = (
@@ -126,28 +126,28 @@ def configure_slave_pdo(rpc: SoemRpc, slave: int, backup_path: str, save: bool) 
                 (map_idx >> 8) & 0xFF,
             ])
             rpc.write_sdo(slave, assign_idx, 0, payload if enable else payload[:2], ca=True)
-            cnt = rpc.read_sdo_int(slave, assign_idx, 0)
+            cnt = rpc.read_sdo_int(slave, assign_idx, 0, width=1)
             if cnt != (1 if enable else 0):
                 raise RpcError(f"CA 分配数量回读不一致: 0x{assign_idx:04x}:00 expected={int(enable)} actual={cnt}")
             if enable:
-                idx = rpc.read_sdo_int(slave, assign_idx, 1)
+                idx = rpc.read_sdo_int(slave, assign_idx, 1, width=2)
                 if idx != map_idx:
                     raise RpcError(f"CA 分配索引回读不一致: expected=0x{map_idx:04x} actual=0x{idx:04x}")
 
         assign(False)
         rpc.write_sdo(slave, map_idx, 0, bytes([0]))
-        if rpc.read_sdo_int(slave, map_idx, 0) != 0:
+        if rpc.read_sdo_int(slave, map_idx, 0, width=1) != 0:
             return False, f"0x{map_idx:04x}:00 清零回读失败"
 
         for n, entry in enumerate(DESIRED_PDO[side], start=1):
             rpc.write_sdo(slave, map_idx, n, entry.to_bytes(4, "little"))
 
         rpc.write_sdo(slave, map_idx, 0, bytes([len(DESIRED_PDO[side])]))
-        if rpc.read_sdo_int(slave, map_idx, 0) != len(DESIRED_PDO[side]):
+        if rpc.read_sdo_int(slave, map_idx, 0, width=1) != len(DESIRED_PDO[side]):
             return False, f"0x{map_idx:04x}:00 激活数量回读失败"
 
         for n, expected in enumerate(DESIRED_PDO[side], start=1):
-            actual = rpc.read_sdo_int(slave, map_idx, n)
+            actual = rpc.read_sdo_int(slave, map_idx, n, width=4)
             if actual != expected:
                 return False, f"激活后映射回读不一致 0x{map_idx:04x}:{n} expected=0x{expected:x} actual=0x{actual:x}"
 
@@ -159,7 +159,7 @@ def configure_slave_pdo(rpc: SoemRpc, slave: int, backup_path: str, save: bool) 
 
     if save:
         slaves = rpc.slaves()
-        sw_now = rpc.read_sdo_int(slave, 0x6041, 0)
+        sw_now = rpc.read_sdo_int(slave, 0x6041, 0, width=2)
         if slaves[slave - 1]["state"] != EC_STATE_PRE_OP or (sw_now & 4):
             return False, "映射已校验，但保存前状态检查失败，未发送保存命令"
         rpc.write_sdo(slave, 0x313D, 0, (33).to_bytes(2, "little"), timeout_us=5000000)
@@ -176,7 +176,7 @@ def configure_slave_pdo(rpc: SoemRpc, slave: int, backup_path: str, save: bool) 
 def main() -> int:
     parser = argparse.ArgumentParser(description="同川 PDO 映射只读比较与批量写入脚本")
     parser.add_argument("-i", "--iface", default="eno0", help="EtherCAT 网卡名称 (默认: eno0)")
-    parser.add_argument("--slave", type=int, default=0, help="单个物理从站序号 (1..N)")
+    parser.add_argument("--slave", type=parse_slave, default=0, help="单个物理从站序号 (十进制或 0x 十六进制，1..65535)")
     parser.add_argument("--slaves", default="", help="批量物理从站列表或范围，例如 2-8,10-16")
     parser.add_argument("--confirm", action="store_true", help="确认执行写入 (默认仅只读比较)")
     parser.add_argument("--backup", default="", help="单从站写入前的备份文件路径 (不得已存在)")

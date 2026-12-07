@@ -422,7 +422,8 @@ bool SoemBus::discover_pdo_layout(int slave, PdoAxisLayout& layout) {
 
 bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
                                 const std::vector<bool>& fixed_csp_flags,
-                                std::string& error) {
+                                std::string& error, PdoMode mode) {
+    const bool persistent = mode == PdoMode::Persistent;
     error.clear();
     if (!initialized_ || slave_count_ <= 0) {
         error = "总线尚未初始化";
@@ -574,22 +575,36 @@ bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
         latest_fb_[i].actual_position = cur_pos;
     }
 
-    start_pdo_thread();
-    for (int w = 0; w < 100 && !has_valid_pdo_.load(); ++w) {
+    BusDiagnostics persistent_diag;
+    if (persistent) {
+        // Seed the outgoing Shutdown frame with the SDO positions before requesting OP.
+        exchange_persistent(desired_cmds_, latest_fb_, persistent_diag);
+    } else {
+        start_pdo_thread();
+    }
+    for (int w = 0; w < 100 && !persistent && !has_valid_pdo_.load(); ++w) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
-    // 6. Transition motion group to OP while 2ms PDO thread continuously feeds frames
+    // Track a persistent OP attempt so failure cleanup still drives Shutdown.
+    if (persistent) operational_ = true;
+
+    // 6. Transition the selected group to OP, keeping Shutdown in its process image.
     request_motion_group_state(context_, EC_STATE_OPERATIONAL, [&](int slave) {
         ecx_writestate(&context_, slave);
     });
 
     bool op_reached = false;
     for (int n = 0; n < 1000; ++n) {
+        if (persistent) ecx_readstate(&context_);
         const bool all_op = motion_group_matches(context_, EC_STATE_OPERATIONAL, [&](int slave, std::uint16_t state) {
+            if (persistent) return context_.slavelist[slave].state;
             return ecx_statecheck(&context_, slave, state, 1000);
         });
-        if (all_op && has_valid_pdo_.load() && last_wkc_.load() >= expected_wkc_) {
+        const bool valid_pdo = persistent
+            ? exchange_persistent(desired_cmds_, latest_fb_, persistent_diag)
+            : has_valid_pdo_.load() && last_wkc_.load() >= expected_wkc_;
+        if (all_op && valid_pdo) {
             op_reached = true;
             break;
         }
@@ -622,7 +637,9 @@ bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
             [&](std::int8_t& display) { return read_sdo(i, SDO_MODE_DISPLAY, 0, display); },
             [&]() {
                 for (int n = 0; n < 25; ++n) {
-                    if (!pdo_healthy_.load()) return false;
+                    if (persistent) {
+                        if (!exchange_persistent(desired_cmds_, latest_fb_, persistent_diag)) return false;
+                    } else if (!pdo_healthy_.load()) return false;
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
                 return pdo_healthy_.load();
@@ -632,10 +649,30 @@ bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
             error = "从站 " + std::to_string(i) + " " + mode_err;
             const auto coe_err = pop_coe_errors();
             if (!coe_err.empty()) error += " [" + coe_err + "]";
-            shutdown_operational();
+            if (!persistent) shutdown_operational();
             return false;
         }
         sdo_modes_[i] = 8;
+    }
+
+    if (persistent) {
+        // Allow mapped mode displays time to settle before the service's stable warmup.
+        auto next = std::chrono::steady_clock::now();
+        for (int cycle = 0; cycle < 250; ++cycle) {
+            bool ready = exchange_persistent(desired_cmds_, latest_fb_, persistent_diag);
+            for (int i = 1; ready && i <= slave_count_; ++i) {
+                if (active_mask_[i]) {
+                    const auto& feedback = latest_fb_[i];
+                    ready = feedback.valid && !is_operation_enabled(feedback.status_word)
+                         && (fixed_csp_mask_[i] || feedback.mode_display == 8);
+                }
+            }
+            if (ready) return true;
+            next = std::max(next + std::chrono::milliseconds(2), std::chrono::steady_clock::now());
+            std::this_thread::sleep_until(next);
+        }
+        error = "OP 下未确认 PDO 反馈、CSP 模式或失能状态";
+        return false;
     }
 
     // Wait briefly for PDO mode display to settle if mapped in TxPDO
@@ -690,6 +727,59 @@ bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
     }
 
     return true;
+}
+
+bool SoemBus::exchange_persistent(const std::vector<PdoAxisCmd>& cmds,
+                                  std::vector<PdoAxisFeedback>& feedback, BusDiagnostics& diag) {
+    if (pdo_running_.load() || expected_wkc_ <= 0 || cmds.size() != active_mask_.size()) return false;
+    const auto start = std::chrono::steady_clock::now();
+    const auto exchange = execute_one_cycle(cmds, latest_fb_);
+    diag.expected_wkc = expected_wkc_;
+    diag.last_wkc = exchange.last.total;
+    diag.healthy = exchange.healthy;
+    diag.last_exchange = exchange;
+    ++diag.total_cycles;
+    if (exchange.attempts > 1) ++diag.retried_cycles;
+    diag.max_cycle_us = std::max(diag.max_cycle_us,
+        static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count()));
+    feedback = latest_fb_;
+    return exchange.healthy;
+}
+
+bool SoemBus::shutdown_persistent() {
+    if (!initialized_) return true;
+
+    bool disabled = !operational_;
+    if (operational_) {
+        const std::vector<PdoAxisCmd> shutdown(active_mask_.size());
+        BusDiagnostics diag;
+        int confirmed_cycles = 0;
+        auto next = std::chrono::steady_clock::now();
+        for (int cycle = 0; cycle < 1000 && confirmed_cycles < 50; ++cycle) {
+            disabled = exchange_persistent(shutdown, latest_fb_, diag);
+            for (int i = 1; disabled && i <= slave_count_; ++i) {
+                if (active_mask_[i]) {
+                    disabled = latest_fb_[i].valid && is_disabled_state(latest_fb_[i].status_word);
+                }
+            }
+            confirmed_cycles = disabled ? confirmed_cycles + 1 : 0;
+            next = std::max(next + std::chrono::milliseconds(2), std::chrono::steady_clock::now());
+            std::this_thread::sleep_until(next);
+        }
+        disabled = confirmed_cycles == 50;
+    }
+    context_.slavelist[0].state = EC_STATE_PRE_OP;
+    const bool requested = ecx_writestate(&context_, 0) > 0;
+    ecx_statecheck(&context_, 0, EC_STATE_PRE_OP, EC_TIMEOUTSTATE);
+    ecx_readstate(&context_);
+    bool preop = true;
+    for (int slave = 1; slave <= slave_count_; ++slave) {
+        preop = (context_.slavelist[slave].state == EC_STATE_PRE_OP) && preop;
+    }
+    operational_ = false;
+    close();
+    return disabled && requested && preop;
 }
 
 void SoemBus::shutdown_operational() {
