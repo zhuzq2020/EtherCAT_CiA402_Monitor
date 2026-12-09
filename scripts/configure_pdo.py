@@ -55,7 +55,7 @@ def parse_slave_list(text: str) -> List[int]:
     return result
 
 
-def inspect_slave_pdo(rpc: SoemRpc, slave: int) -> Tuple[bool, List[bool], str, str]:
+def inspect_slave_pdo(rpc: SoemRpc, slave: int, sides: Tuple[int, ...] = (0, 1)) -> Tuple[bool, List[bool], str, str]:
     """Read and compare current PDO mapping against DESIRED_PDO. Returns (ok, matches, snapshot, detail)."""
     vendor = rpc.read_sdo_int(slave, 0x1018, 1, width=4)
     if vendor != TONGCHUAN_VENDOR_ID:
@@ -98,21 +98,32 @@ def inspect_slave_pdo(rpc: SoemRpc, slave: int) -> Tuple[bool, List[bool], str, 
                     )
 
     snapshot = "\n".join(lines) + "\n"
-    detail = f"RxPDO(17B): {'一致' if matches[0] else '需重写'}; TxPDO(25B): {'一致' if matches[1] else '需重写'}"
+    parts = []
+    if 0 in sides:
+        parts.append(f"RxPDO(17B): {'一致' if matches[0] else '需重写'}")
+    if 1 in sides:
+        parts.append(f"TxPDO(25B): {'一致' if matches[1] else '需重写'}")
+    detail = "; ".join(parts)
     return True, matches, snapshot, detail
 
 
-def configure_slave_pdo(rpc: SoemRpc, slave: int, backup_path: str, save: bool) -> Tuple[bool, str]:
-    ok, matches, snapshot, detail = inspect_slave_pdo(rpc, slave)
+def configure_slave_pdo(
+    rpc: SoemRpc,
+    slave: int,
+    backup_path: str,
+    save: bool,
+    sides: Tuple[int, ...] = (0, 1),
+) -> Tuple[bool, str]:
+    ok, matches, snapshot, detail = inspect_slave_pdo(rpc, slave, sides=sides)
     if not ok:
         return False, detail
     print(snapshot, end="")
-    if matches[0] and matches[1] and not save:
+    if all(matches[s] for s in sides) and not save:
         return True, detail
 
     write_bytes_exclusive(backup_path, snapshot.encode("utf-8"))
 
-    for side in range(2):
+    for side in sides:
         if matches[side]:
             continue
         assign_idx = ASSIGNMENTS[side]
@@ -153,9 +164,13 @@ def configure_slave_pdo(rpc: SoemRpc, slave: int, backup_path: str, save: bool) 
 
         assign(True)
 
-    ok2, matches2, _, detail2 = inspect_slave_pdo(rpc, slave)
-    if not ok2 or not (matches2[0] and matches2[1]):
+    ok2, matches2, _, detail2 = inspect_slave_pdo(rpc, slave, sides=sides)
+    if not ok2 or not all(matches2[s] for s in sides):
         return False, f"最终 PDO 回读不一致 ({detail2})；原映射备份: {backup_path}"
+
+    side_label = " ".join(
+        (["Rx=17B"] if 0 in sides else []) + (["Tx=25B"] if 1 in sides else [])
+    )
 
     if save:
         slaves = rpc.slaves()
@@ -165,12 +180,12 @@ def configure_slave_pdo(rpc: SoemRpc, slave: int, backup_path: str, save: bool) 
         rpc.write_sdo(slave, 0x313D, 0, (33).to_bytes(2, "little"), timeout_us=5000000)
         import time
         time.sleep(0.5)
-        ok3, matches3, _, detail3 = inspect_slave_pdo(rpc, slave)
-        if not ok3 or not (matches3[0] and matches3[1]):
+        ok3, matches3, _, detail3 = inspect_slave_pdo(rpc, slave, sides=sides)
+        if not ok3 or not all(matches3[s] for s in sides):
             return False, f"保存命令已应答，但保存后映射检查失败: {detail3}"
-        return True, "PDO SAVE ACK: Rx=17B Tx=25B；0x313D:00=33 已应答，保存后映射一致"
+        return True, f"PDO SAVE ACK: {side_label}；0x313D:00=33 已应答，保存后映射一致"
 
-    return True, "PDO WRITE PASS: Rx=17B Tx=25B；未保存 Flash"
+    return True, f"PDO WRITE PASS: {side_label}；未保存 Flash"
 
 
 def main() -> int:
@@ -182,7 +197,14 @@ def main() -> int:
     parser.add_argument("--backup", default="", help="单从站写入前的备份文件路径 (不得已存在)")
     parser.add_argument("--backup-dir", default="", help="批量写入前的备份目录 (不得已存在)")
     parser.add_argument("--save", action="store_true", help="映射核验后写 0x313D:00=33 保存")
+    parser.add_argument("--rx-only", action="store_true", help="仅核验/重写 RxPDO (0x1C12/0x1601)，保持 TxPDO 不变")
+    parser.add_argument("--tx-only", action="store_true", help="仅核验/重写 TxPDO (0x1C13/0x1A01)，保持 RxPDO 不变")
     args = parser.parse_args()
+
+    if args.rx_only and args.tx_only:
+        print("--rx-only 与 --tx-only 不能同时指定", file=sys.stderr)
+        return 1
+    sides: Tuple[int, ...] = (0,) if args.rx_only else ((1,) if args.tx_only else (0, 1))
 
     if args.save and not args.confirm:
         print("--save 必须同时指定 --confirm 和备份路径", file=sys.stderr)
@@ -206,7 +228,7 @@ def main() -> int:
     try:
         with SoemRpc(args.iface) as rpc:
             for s in targets:
-                ok, _, snapshot, detail = inspect_slave_pdo(rpc, s)
+                ok, _, snapshot, detail = inspect_slave_pdo(rpc, s, sides=sides)
                 if not ok:
                     print(f"[FAIL] slave {s}: {detail}", file=sys.stderr)
                     return 1
@@ -231,7 +253,7 @@ def main() -> int:
                     if args.backup_dir
                     else args.backup
                 )
-                ok, detail = configure_slave_pdo(rpc, s, bpath, args.save)
+                ok, detail = configure_slave_pdo(rpc, s, bpath, args.save, sides=sides)
                 print(f"{'[PASS]' if ok else '[FAIL]'} slave {s}: {detail}")
                 if not ok:
                     print(

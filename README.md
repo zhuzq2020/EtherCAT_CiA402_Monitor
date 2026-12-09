@@ -31,6 +31,10 @@
 ./scripts/grant_cap.sh
 # 运行单元测试
 ctest --test-dir build --output-on-failure
+# 启动网口
+sudo ip link set dev eth1 up
+# 等待 Link detected: yes（RTL8211F 协商约需几秒到十几秒）
+ethtool eth1 | grep -E "Speed|Duplex|Link detected"
 ```
 
 ---

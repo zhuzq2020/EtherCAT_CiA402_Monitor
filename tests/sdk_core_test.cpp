@@ -142,6 +142,27 @@ int main() {
                   "Fairino Fr_Cobot_Axle capabilities");
         }
 
+        // 9. PDO mapping entry validation & NIC link state query
+        {
+            std::string reason;
+            check(validate_pdo_mapping_entry(0x60600008U, &reason), "valid 0x6060:00 8-bit entry");
+            check(validate_pdo_mapping_entry(0x60400010U, &reason), "valid 0x6040:00 16-bit entry");
+            check(validate_pdo_mapping_entry(0x607A0020U, &reason), "valid 0x607A:00 32-bit entry");
+            check(validate_pdo_mapping_entry(0x00000008U, &reason), "valid bit-alignment padding entry");
+            check(!validate_pdo_mapping_entry(0x039CAEC8U, &reason) &&
+                      reason.find("0x039caec8") != std::string::npos &&
+                      reason.find("bits=200") != std::string::npos,
+                  "decimal-as-hex 60600008 (0x039caec8) rejected with diagnostics");
+            check(!validate_pdo_mapping_entry(0x60600000U, &reason), "zero-width entry rejected");
+            check(!validate_pdo_mapping_entry(0x60600048U, &reason), ">64-bit entry rejected");
+            check(!validate_pdo_mapping_entry(0x00000108U, &reason), "non-zero subindex on index 0 rejected");
+
+            const auto lo_link = query_interface_link_state("lo");
+            check(lo_link.queried && lo_link.up && lo_link.running, "loopback interface is UP and RUNNING");
+            const auto bad_link = query_interface_link_state("no_such_nic99");
+            check(!bad_link.queried, "nonexistent interface not queried");
+        }
+
         std::cout << "SDK core unit checks passed\n";
         return 0;
     } catch (const std::exception& e) {

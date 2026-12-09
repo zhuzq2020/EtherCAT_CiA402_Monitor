@@ -12,11 +12,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <net/if.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sstream>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -126,6 +128,42 @@ std::string describe_foreign_master(const std::string& iface, const ForeignMaste
     return out.str();
 }
 
+InterfaceLinkState query_interface_link_state(const std::string& iface) {
+    InterfaceLinkState state;
+    if (!valid_iface_name(iface)) return state;
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return state;
+    struct ifreq ifr{};
+    std::strncpy(ifr.ifr_name, iface.c_str(), IFNAMSIZ - 1);
+    if (::ioctl(fd, SIOCGIFFLAGS, &ifr) == 0) {
+        state.queried = true;
+        state.up = (ifr.ifr_flags & IFF_UP) != 0;
+        state.running = (ifr.ifr_flags & IFF_RUNNING) != 0;
+    }
+    ::close(fd);
+    return state;
+}
+
+bool validate_pdo_mapping_entry(std::uint32_t entry, std::string* reason) {
+    const auto obj = static_cast<std::uint16_t>(entry >> 16);
+    const unsigned sub = (entry >> 8) & 0xFFU;
+    const unsigned width = entry & 0xFFU;
+    const bool valid_padding = (obj == 0x0000U && sub == 0x00U);
+    const bool valid_object = (obj >= 0x1000U);
+    if (width == 0 || width > 64 || (!valid_object && !valid_padding)) {
+        if (reason) {
+            std::ostringstream oss;
+            oss << "0x" << std::hex << std::setw(8) << std::setfill('0') << entry
+                << " (index=0x" << std::setw(4) << obj
+                << ", sub=0x" << std::setw(2) << sub
+                << std::dec << ", bits=" << width << ")";
+            *reason = oss.str();
+        }
+        return false;
+    }
+    return true;
+}
+
 InterfaceLock::~InterfaceLock() {
     release();
 }
@@ -233,8 +271,19 @@ bool SoemBus::init(bool acquire_lock) {
 
     slave_count_ = ecx_config_init(&context_);
     if (slave_count_ <= 0) {
-        std::cerr << "[提示] 网口 " << iface_ << " 上未扫描到任何 EtherCAT 从站。\n"
-                  << "       请检查驱动器供电及网线物理连接。\n";
+        const auto link = query_interface_link_state(iface_);
+        std::cerr << "[提示] 网口 " << iface_ << " 上未扫描到任何 EtherCAT 从站。\n";
+        if (link.queried && !link.up) {
+            std::cerr << "       检测到网口 " << iface_
+                      << " 当前处于 DOWN 状态（SOEM 不会自动拉起网卡）。\n"
+                      << "       请先执行: sudo ip link set dev " << iface_
+                      << " up，等待物理链路 UP 后重试。\n";
+        } else if (link.queried && !link.running) {
+            std::cerr << "       检测到网口 " << iface_
+                      << " 已 UP 但无物理载波 (NO-CARRIER)，请等待 PHY 协商完成或检查网线及从站供电。\n";
+        } else {
+            std::cerr << "       请检查驱动器供电及网线物理连接。\n";
+        }
         close();
         return false;
     }
@@ -359,7 +408,8 @@ int SoemBus::write_esc_reg(int slave, std::uint16_t reg, const void* data, std::
                     reg, static_cast<int>(size), const_cast<void*>(data), EC_TIMEOUTRET);
 }
 
-bool SoemBus::discover_side_mapping(int slave, std::uint16_t assignment, bool output, PdoAxisLayout& layout) {
+bool SoemBus::discover_side_mapping(int slave, std::uint16_t assignment, bool output,
+                                    PdoAxisLayout& layout, std::string* detail) {
     std::uint8_t count = 0;
     if (!read_sdo(slave, assignment, 0, count) || count == 0 || count > 16) {
         return false;
@@ -377,10 +427,19 @@ bool SoemBus::discover_side_mapping(int slave, std::uint16_t assignment, bool ou
             if (!read_sdo(slave, index, static_cast<std::uint8_t>(e), value)) {
                 return false;
             }
+            std::string entry_err;
+            if (!validate_pdo_mapping_entry(value, &entry_err)) {
+                if (detail) {
+                    std::ostringstream oss;
+                    oss << "PDO 映射条目 0x" << std::hex << index << ":" << std::dec << e
+                        << "=" << entry_err << " 非法（请检查是否存在十进制/十六进制误写）";
+                    *detail = oss.str();
+                }
+                return false;
+            }
             const auto obj = static_cast<std::uint16_t>(value >> 16);
             const unsigned sub = (value >> 8) & 0xFFU;
             const unsigned width = value & 0xFFU;
-            if (width == 0) return false;
 
             int* field = nullptr;
             unsigned expected_bits = 0;
@@ -413,10 +472,11 @@ bool SoemBus::discover_side_mapping(int slave, std::uint16_t assignment, bool ou
     return true;
 }
 
-bool SoemBus::discover_pdo_layout(int slave, PdoAxisLayout& layout) {
+bool SoemBus::discover_pdo_layout(int slave, PdoAxisLayout& layout, std::string* detail) {
     layout = PdoAxisLayout{};
-    if (!discover_side_mapping(slave, 0x1C12, true, layout)) return false;
-    if (!discover_side_mapping(slave, 0x1C13, false, layout)) return false;
+    if (detail) detail->clear();
+    if (!discover_side_mapping(slave, 0x1C12, true, layout, detail)) return false;
+    if (!discover_side_mapping(slave, 0x1C13, false, layout, detail)) return false;
     return layout.valid();
 }
 
@@ -474,8 +534,10 @@ bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
             continue;
         }
         any_active = true;
-        if (!discover_pdo_layout(i, layouts_[i])) {
+        std::string pdo_detail;
+        if (!discover_pdo_layout(i, layouts_[i], &pdo_detail)) {
             error = "从站 " + std::to_string(i) + " (" + group_info[i - 1].name + ") 无法核验 PDO 核心字段映射 (0x6040/0x607A/0x6041/0x6064)";
+            if (!pdo_detail.empty()) error += "；" + pdo_detail;
             return false;
         }
         if (fixed_csp_mask_[i]) {

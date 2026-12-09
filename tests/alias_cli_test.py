@@ -53,6 +53,7 @@ for args in (
     ["--slave", "2", "--save"],
     ["--slaves", "2-8", "--save"],
     ["--slave", "2", "--save", "--confirm"],
+    ["--slave", "2", "--rx-only", "--tx-only"],
 ):
     res = subprocess.run([sys.executable, cfg_pdo_py, *args], capture_output=True, text=True)
     assert res.returncode == 1, (args, res)

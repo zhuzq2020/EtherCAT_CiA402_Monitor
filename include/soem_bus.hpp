@@ -50,6 +50,17 @@ int count_ecat_packet_sockets(const std::string& proc_net_packet, unsigned ifind
 ForeignMasterInfo detect_foreign_master(const std::string& iface);
 std::string describe_foreign_master(const std::string& iface, const ForeignMasterInfo& info);
 
+struct InterfaceLinkState {
+    bool queried{false};
+    bool up{false};
+    bool running{false};
+};
+InterfaceLinkState query_interface_link_state(const std::string& iface);
+
+// Validates a 32-bit CoE PDO mapping entry (index[31:16], sub[15:8], bits[7:0]).
+// Allows standard CoE objects (index >= 0x1000) and bit-alignment padding (0x0000:00).
+bool validate_pdo_mapping_entry(std::uint32_t entry, std::string* reason = nullptr);
+
 // Byte offsets discovered dynamically from 0x1C12 / 0x1C13 PDO mappings.
 struct PdoAxisLayout {
     int cw{-1};            // 0x6040:00 uint16 (required)
@@ -162,7 +173,7 @@ public:
     int write_esc_reg(int slave, std::uint16_t reg, const void* data, std::size_t size);
 
     // Discover PDO mapping offsets from 0x1C12 (Rx) and 0x1C13 (Tx)
-    bool discover_pdo_layout(int slave, PdoAxisLayout& layout);
+    bool discover_pdo_layout(int slave, PdoAxisLayout& layout, std::string* detail = nullptr);
 
     enum class PdoMode { Foreground, Persistent };
     // Foreground mode uses the cyclic worker and resets pre-existing CiA-402 faults.
@@ -188,7 +199,8 @@ public:
     const std::vector<PdoAxisLayout>& layouts() const noexcept { return layouts_; }
 
 private:
-    bool discover_side_mapping(int slave, std::uint16_t assignment, bool output, PdoAxisLayout& layout);
+    bool discover_side_mapping(int slave, std::uint16_t assignment, bool output, PdoAxisLayout& layout,
+                               std::string* detail = nullptr);
     void start_pdo_thread();
     void stop_pdo_thread();
     void pdo_worker_loop();
