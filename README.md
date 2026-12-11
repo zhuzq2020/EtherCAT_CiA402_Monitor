@@ -39,6 +39,8 @@ ethtool eth1 | grep -E "Speed|Duplex|Link detected"
 
 ---
 
+架构、PDO 调用链和分阶段验收见 [EtherCAT 架构与改进交付](docs/ethercat-audit/00-EtherCAT架构与改进交付.md)。可直接运行 [SOEM 通信故障回归](tests/comm_faults/README.md)，也可提供审计版源码运行 [IgH 1.6.9 独立回归](tests/igh_faults/README.md)。
+
 ## 3. 底层指令速查 (`./build/arm_maint`)
 
 统一前缀：`./build/arm_maint -i eno0 <命令> [参数]`（未配置 `grant_cap.sh` 时加 `sudo`）。  
