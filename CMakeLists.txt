@@ -87,7 +87,7 @@ if(BUILD_TESTING)
     target_link_options(comm_faults_test PRIVATE
         -Wl,--wrap=socket -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=ppoll -rdynamic)
     foreach(scenario IN ITEMS
-            nominal_split reordered_frames short_wkc zero_wkc excess_wkc_baseline
+            nominal_split reordered_frames short_wkc zero_wkc wkc_consistency combined_wkc_consistency
             all_frames_dropped missing_with_high_wkc late_stale_frame mismatched_command
             carrier_loss_recovery retry_preserves_payload deadline_overrun separate_dc_wkc)
         add_test(NAME comm_faults.${scenario} COMMAND comm_faults_test ${scenario})

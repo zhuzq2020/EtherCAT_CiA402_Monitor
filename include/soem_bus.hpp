@@ -212,7 +212,7 @@ private:
     ecx_contextt context_{};
     std::vector<std::uint8_t> iomap_;
     int slave_count_{0};
-    int expected_wkc_{0};
+    PdoWkcExpectation expected_wkc_;
     bool initialized_{false};
     bool shared_nic_{false};
     bool operational_{false};

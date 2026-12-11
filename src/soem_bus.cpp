@@ -310,7 +310,7 @@ void SoemBus::close() {
         initialized_ = false;
         operational_ = false;
         slave_count_ = 0;
-        expected_wkc_ = 0;
+        expected_wkc_ = {};
         active_mask_.clear();
         fixed_csp_mask_.clear();
         sdo_modes_.clear();
@@ -593,10 +593,10 @@ bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
         }
     }
 
-    expected_wkc_ = context_.grouplist[kMotionPdoGroup].outputsWKC * 2 +
-                    context_.grouplist[kMotionPdoGroup].inputsWKC;
-    if (expected_wkc_ <= 0) {
-        error = "运动组期望 WKC 无效 (" + std::to_string(expected_wkc_) + ")";
+    const auto& motion_group = context_.grouplist[kMotionPdoGroup];
+    expected_wkc_ = {motion_group.inputsWKC, motion_group.outputsWKC, motion_group.blockLRW != 0};
+    if (expected_wkc_.total() <= 0) {
+        error = "运动组期望 WKC 无效 (" + std::to_string(expected_wkc_.total()) + ")";
         return false;
     }
 
@@ -663,9 +663,13 @@ bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
             if (persistent) return context_.slavelist[slave].state;
             return ecx_statecheck(&context_, slave, state, 1000);
         });
-        const bool valid_pdo = persistent
-            ? exchange_persistent(desired_cmds_, latest_fb_, persistent_diag)
-            : has_valid_pdo_.load() && last_wkc_.load() >= expected_wkc_;
+        bool valid_pdo;
+        if (persistent) {
+            valid_pdo = exchange_persistent(desired_cmds_, latest_fb_, persistent_diag);
+        } else {
+            std::lock_guard<std::mutex> lock(pdo_mutex_);
+            valid_pdo = last_exchange_.healthy;
+        }
         if (all_op && valid_pdo) {
             op_reached = true;
             break;
@@ -677,7 +681,7 @@ bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
         stop_pdo_thread();
         ecx_readstate(&context_);
         std::ostringstream oss;
-        oss << "从站未能全部进入 OP 状态 (WKC=" << last_wkc_.load() << "/" << expected_wkc_ << ")";
+        oss << "从站未能全部进入 OP 状态 (WKC=" << last_wkc_.load() << "/" << expected_wkc_.total() << ")";
         for (int i = 1; i <= slave_count_; ++i) {
             if (active_mask_[i]) {
                 oss << "；S" << i << " state=0x" << std::hex << context_.slavelist[i].state
@@ -793,10 +797,10 @@ bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
 
 bool SoemBus::exchange_persistent(const std::vector<PdoAxisCmd>& cmds,
                                   std::vector<PdoAxisFeedback>& feedback, BusDiagnostics& diag) {
-    if (pdo_running_.load() || expected_wkc_ <= 0 || cmds.size() != active_mask_.size()) return false;
+    if (pdo_running_.load() || expected_wkc_.total() <= 0 || cmds.size() != active_mask_.size()) return false;
     const auto start = std::chrono::steady_clock::now();
     const auto exchange = execute_one_cycle(cmds, latest_fb_);
-    diag.expected_wkc = expected_wkc_;
+    diag.expected_wkc = expected_wkc_.total();
     diag.last_wkc = exchange.last.total;
     diag.healthy = exchange.healthy;
     diag.last_exchange = exchange;
@@ -887,6 +891,10 @@ void SoemBus::start_pdo_thread() {
     retried_cycles_.store(0);
     max_cycle_us_.store(0);
     max_late_us_.store(0);
+    {
+        std::lock_guard<std::mutex> lock(pdo_mutex_);
+        last_exchange_ = {};
+    }
     pdo_running_.store(true);
     pdo_thread_ = std::thread(&SoemBus::pdo_worker_loop, this);
 }
@@ -920,7 +928,7 @@ void SoemBus::set_all_cmds(const std::vector<PdoAxisCmd>& cmds) {
 bool SoemBus::snapshot_feedback(std::vector<PdoAxisFeedback>& out_fb, BusDiagnostics& out_diag) {
     std::lock_guard<std::mutex> lock(pdo_mutex_);
     out_fb = latest_fb_;
-    out_diag.expected_wkc = expected_wkc_;
+    out_diag.expected_wkc = expected_wkc_.total();
     out_diag.last_wkc = last_wkc_.load();
     out_diag.total_cycles = total_cycles_.load();
     out_diag.retried_cycles = retried_cycles_.load();
@@ -933,7 +941,7 @@ bool SoemBus::snapshot_feedback(std::vector<PdoAxisFeedback>& out_fb, BusDiagnos
 
 BusDiagnostics SoemBus::diagnostics() const {
     BusDiagnostics d;
-    d.expected_wkc = expected_wkc_;
+    d.expected_wkc = expected_wkc_.total();
     d.last_wkc = last_wkc_.load();
     d.total_cycles = total_cycles_.load();
     d.retried_cycles = retried_cycles_.load();
@@ -947,7 +955,7 @@ void SoemBus::report_diagnostics(const std::string& context_msg) {
     stop_pdo_thread();
     ecx_readstate(&context_);
     std::cerr << "\n[总线异常] " << context_msg
-              << " | WKC=" << last_wkc_.load() << "/" << expected_wkc_
+              << " | WKC=" << last_wkc_.load() << "/" << expected_wkc_.total()
               << " | 总周期=" << total_cycles_.load()
               << " | 重试=" << retried_cycles_.load()
               << " | 最大交换=" << max_cycle_us_.load() << "us"

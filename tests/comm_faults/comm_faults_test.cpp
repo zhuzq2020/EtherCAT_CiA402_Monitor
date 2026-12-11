@@ -104,8 +104,9 @@ public:
         check(clock() == before_us, "steady_clock is not using the virtual monotonic clock");
         link.script(rules);
         const auto& group = context_->grouplist[kGroup];
-        check(group.outputsWKC * 2 + group.inputsWKC == kExpectedWkc, "unexpected fixture WKC");
-        const auto result = robot_maint::bounded_pdo_exchange(kExpectedWkc, clock, [&](int timeout_us) {
+        const robot_maint::PdoWkcExpectation expected{group.inputsWKC, group.outputsWKC, group.blockLRW != 0};
+        check(expected.total() == kExpectedWkc, "unexpected fixture WKC");
+        const auto result = robot_maint::bounded_pdo_exchange(expected, clock, [&](int timeout_us) {
             const int sent = ecx_send_processdata_group(context_.get(), kGroup);
             auto frame = robot_maint::receive_pdo_frames(*context_, timeout_us);
             frame.sent = sent > 0;
@@ -180,14 +181,24 @@ void zero_wkc() {
     check(cycle.last.no_frame == 0 && cycle.last.missing == 0, "zero WKC was classified as frame loss");
 }
 
-void excess_wkc_baseline() {
+void wkc_consistency() {
     PdoFixture pdo;
-    const auto excess = pdo.cycle({lrd(), lwr(15)});
-    check(excess.healthy && excess.attempts == 1 && excess.last.total == 44,
-          "baseline changed: review the decision to accept above-target WKC");
-    const auto offset = pdo.cycle({lrd(16), lwr(13)});
-    check(offset.healthy && offset.last.total == 42 && offset.last.output == 13,
-          "baseline changed: review the decision to accept offsetting directional WKC");
+    const auto excess = pdo.cycle({lrd(), lwr(15), lrd(), lwr(15)});
+    check(!excess.healthy && excess.attempts == 2 && excess.last.total == 44 && excess.last.missing == 0,
+          "above-target WKC must fail even with every frame received");
+    const auto offset = pdo.cycle({lrd(16), lwr(13), lrd(12), lwr(15)});
+    check(!offset.healthy && offset.attempts == 2 && offset.first.total == 42 && offset.last.total == 42,
+          "offsetting directional WKC must fail even when the total is exact");
+    const auto retry = pdo.cycle({lrd(16), lwr(13), lrd(), lwr()});
+    check(retry.healthy && retry.attempts == 2 && retry.last.input == 14 && retry.last.output == 14,
+          "a complete independent retry may recover a directional mismatch");
+}
+
+void combined_wkc_consistency() {
+    PdoFixture pdo(false);
+    const auto cycle = pdo.cycle({lrw(43), lrw(42)});
+    check(cycle.healthy && cycle.attempts == 2 && cycle.first.total == 43 && cycle.last.total == 42,
+          "LRW requires an exact total and has no separate read and write counters");
 }
 
 void all_frames_dropped() {
@@ -259,7 +270,7 @@ void deadline_overrun() {
     PdoFixture pdo;
     // The second LWR becomes ready during the driver's final 50 us poll, past 2000 us.
     const auto cycle = pdo.cycle({lrd(14, 990), drop(EC_CMD_LWR), lrd(14, 950), lwr(14, 975)});
-    check(cycle.attempts == 2 && cycle.first.no_frame == 1 && cycle.last.complete(kExpectedWkc),
+    check(cycle.attempts == 2 && cycle.first.no_frame == 1 && cycle.last.complete({14, 14, true}),
           "fixture did not obtain a complete but late retry");
     check(!cycle.healthy && pdo.link.now_us() == 2015, "a response beyond the cycle deadline became healthy");
 }
@@ -277,7 +288,8 @@ constexpr std::pair<std::string_view, void (*)()> cases[] = {
     {"reordered_frames", reordered_frames},
     {"short_wkc", short_wkc},
     {"zero_wkc", zero_wkc},
-    {"excess_wkc_baseline", excess_wkc_baseline},
+    {"wkc_consistency", wkc_consistency},
+    {"combined_wkc_consistency", combined_wkc_consistency},
     {"all_frames_dropped", all_frames_dropped},
     {"missing_with_high_wkc", missing_with_high_wkc},
     {"late_stale_frame", late_stale_frame},

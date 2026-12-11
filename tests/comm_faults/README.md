@@ -34,7 +34,8 @@ ctest --test-dir build/comm-faults -L comm_faults --output-junit comm-faults.xml
 | `reordered_frames` | LWR 帧早于 LRD 返回。实际 NIC 驱动按索引缓存及匹配，交换完成。 |
 | `short_wkc` | 两次交换分别返回 40 和 28。每次独立判断，两次都不完整。 |
 | `zero_wkc` | 两个 LRW 回复的 WKC 都是 0。收到的帧数有效，健康状态为失败。 |
-| `excess_wkc_baseline` | 记录现有策略。WKC 44 可通过，`LRD=16` 与 `LWR=13` 的总和 42 也可通过。修改方向或精确计数策略时同步修改断言。 |
+| `wkc_consistency` | 拒绝 WKC 44，并拒绝读写方向偏差相互抵消得到的 42。仅当独立重试的 LRD、LWR 各自达标时才恢复。 |
+| `combined_wkc_consistency` | LRW 回包 43 触发重试，下一次回包恰为 42 时恢复。LRW 使用报文总 WKC。 |
 | `all_frames_dropped` | 两次 LRW 都丢失。虚拟时间耗尽 2,000 µs，`EC_NOFRAME` 与输入原值保留。 |
 | `missing_with_high_wkc` | LRD 的 WKC 已达 42，LWR 无响应。缺帧独立计数使两次交换均失败。 |
 | `late_stale_frame` | 首次交换超时后，旧索引响应先于新索引响应到达。只有新响应更新输入。 |

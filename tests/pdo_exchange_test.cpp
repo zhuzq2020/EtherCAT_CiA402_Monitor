@@ -68,35 +68,36 @@ int main(){try{
     check(cycle()==14&&commands==std::vector<int>({EC_CMD_LRW}),"observed partial LRW WKC is never normalized to healthy");
     using robot_maint::PdoFrameResult;
     using robot_maint::bounded_pdo_exchange;
+    const robot_maint::PdoWkcExpectation expected_split{14,14,true};
     std::int64_t now=0;int attempts=0;
     auto clock=[&]{return now;};
     auto full=PdoFrameResult{42,14,14,0,true};
     auto partial=PdoFrameResult{14,14,0,0,true};
-    auto result=bounded_pdo_exchange(42,clock,[&](int timeout){
+    auto result=bounded_pdo_exchange(expected_split,clock,[&](int timeout){
         check(timeout<=1000,"each attempt has bounded wait");++attempts;now+=500;
         return attempts==1?partial:full;
     });
     check(result.healthy&&result.attempts==2&&result.first.total==14&&result.last.total==42,"retry requires complete new exchange");
     now=0;attempts=0;
-    result=bounded_pdo_exchange(42,clock,[&](int){++attempts;now+=500;return attempts==1?partial:PdoFrameResult{28,0,14,0,true};});
+    result=bounded_pdo_exchange(expected_split,clock,[&](int){++attempts;now+=500;return attempts==1?partial:PdoFrameResult{28,0,14,0,true};});
     check(!result.healthy&&attempts==2,"partial read and partial write from separate attempts never combine");
     now=0;attempts=0;
-    result=bounded_pdo_exchange(42,clock,[&](int){++attempts;now+=2100;return full;});
+    result=bounded_pdo_exchange(expected_split,clock,[&](int){++attempts;now+=2100;return full;});
     check(!result.healthy&&attempts==1,"full response after cycle deadline cannot advance motion");
     now=0;attempts=0;
-    result=bounded_pdo_exchange(42,clock,[&](int timeout){++attempts;
+    result=bounded_pdo_exchange(expected_split,clock,[&](int timeout){++attempts;
         if(attempts==1){now+=1500;return partial;}
         check(timeout==500,"retry wait constrained by remaining cycle budget");now+=400;return full;
     });
     check(result.healthy&&attempts==2,"recovery within remaining cycle budget");
     now=0;attempts=0;
-    result=bounded_pdo_exchange(42,clock,[&](int){++attempts;now+=500;return full;});
+    result=bounded_pdo_exchange(expected_split,clock,[&](int){++attempts;now+=500;return full;});
     check(result.healthy&&attempts==1,"healthy cycle never retransmits");
     now=0;attempts=0;
-    result=bounded_pdo_exchange(42,clock,[&](int){++attempts;now+=500;auto missing=full;missing.missing=1;return missing;});
+    result=bounded_pdo_exchange(expected_split,clock,[&](int){++attempts;now+=500;auto missing=full;missing.missing=1;return missing;});
     check(!result.healthy&&attempts==2,"missing frame fails even if aggregate WKC is high");
     group.blockLRW=14;input_wkc=14;now=0;attempts=0;writes.clear();
-    result=bounded_pdo_exchange(42,clock,[&](int){
+    result=bounded_pdo_exchange(expected_split,clock,[&](int){
         output_wkc=++attempts==1?0:14;cycle();now+=500;return frames;
     });
     check(result.healthy&&writes.size()==2&&writes[0]==writes[1],"actual retry repeats identical output payload");
