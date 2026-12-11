@@ -77,6 +77,23 @@ if(BUILD_TESTING)
         -Wl,--wrap=ecx_outframe_red -Wl,--wrap=ecx_waitinframe)
     add_test(NAME pdo_exchange COMMAND pdo_exchange_test)
 
+    add_executable(comm_faults_test
+        tests/comm_faults/comm_faults_test.cpp
+        tests/comm_faults/virtual_link.cpp
+        src/pdo_exchange.cpp)
+    target_include_directories(comm_faults_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(comm_faults_test PRIVATE soem_static pthread)
+    target_compile_options(comm_faults_test PRIVATE -Wall -Wextra -Werror)
+    target_link_options(comm_faults_test PRIVATE
+        -Wl,--wrap=socket -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=ppoll -rdynamic)
+    foreach(scenario IN ITEMS
+            nominal_split reordered_frames short_wkc zero_wkc excess_wkc_baseline
+            all_frames_dropped missing_with_high_wkc late_stale_frame mismatched_command
+            carrier_loss_recovery retry_preserves_payload deadline_overrun separate_dc_wkc)
+        add_test(NAME comm_faults.${scenario} COMMAND comm_faults_test ${scenario})
+        set_tests_properties(comm_faults.${scenario} PROPERTIES LABELS "comm_faults" TIMEOUT 10)
+    endforeach()
+
     add_executable(motion_pdo_group_test tests/motion_pdo_group_test.cpp)
     target_include_directories(motion_pdo_group_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_link_libraries(motion_pdo_group_test PRIVATE soem_static)
