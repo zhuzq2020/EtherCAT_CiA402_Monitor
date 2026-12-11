@@ -288,8 +288,9 @@ bool SoemBus::init(bool acquire_lock) {
         return false;
     }
 
-    if (slave_count_ > 64) {
-        std::cerr << "[错误] 扫描到 " << slave_count_ << " 个从站，超过 SDK 最大支持数 (64)。\n";
+    if (slave_count_ > kMaxSlaves) {
+        std::cerr << "[错误] 扫描到 " << slave_count_ << " 个从站，超过 SDK 最大支持数 ("
+                  << kMaxSlaves << ")。\n";
         close();
         return false;
     }
@@ -313,7 +314,6 @@ void SoemBus::close() {
         expected_wkc_ = {};
         active_mask_.clear();
         fixed_csp_mask_.clear();
-        sdo_modes_.clear();
         layouts_.clear();
     }
     lock_.release();
@@ -511,7 +511,7 @@ bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
     // 2. Build active mask & discover PDO layouts + request CSP in PRE-OP
     active_mask_.assign(slave_count_ + 1, false);
     fixed_csp_mask_.assign(slave_count_ + 1, false);
-    sdo_modes_.assign(slave_count_ + 1, 0);
+    for (auto& mode : sdo_modes_) mode.store(0, std::memory_order_relaxed);
     layouts_.assign(slave_count_ + 1, PdoAxisLayout{});
 
     for (int s : active_slaves) {
@@ -541,7 +541,7 @@ bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
             return false;
         }
         if (fixed_csp_mask_[i]) {
-            sdo_modes_[i] = 8;
+            sdo_modes_[i].store(8, std::memory_order_relaxed);
         } else {
             std::string mode_err;
             if (!request_csp_mode([&](std::int8_t mode) { return write_sdo(i, SDO_MODE_OF_OPERATION, 0, mode); }, mode_err)) {
@@ -718,7 +718,7 @@ bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
             if (!persistent) shutdown_operational();
             return false;
         }
-        sdo_modes_[i] = 8;
+        sdo_modes_[i].store(8, std::memory_order_relaxed);
     }
 
     if (persistent) {
@@ -741,40 +741,33 @@ bool SoemBus::enter_operational(const std::vector<int>& active_slaves,
         return false;
     }
 
-    // Wait briefly for PDO mode display to settle if mapped in TxPDO
-    for (int n = 0; n < 250; ++n) {
-        std::vector<PdoAxisFeedback> fb;
-        BusDiagnostics diag;
-        if (snapshot_feedback(fb, diag)) {
-            if (!diag.healthy) {
-                error = "确认 CSP 模式期间 PDO 通信异常";
-                shutdown_operational();
-                return false;
+    // Require a complete current exchange before accepting axis mode feedback.
+    std::vector<PdoAxisFeedback> fb;
+    BusDiagnostics diag;
+    const bool csp_ready = confirm_csp_pdo_feedback([&] {
+        const bool available = snapshot_feedback(fb, diag);
+        if (!diag.healthy) return CspPdoState::CommunicationFault;
+        if (!available || !diag.last_exchange.healthy) return CspPdoState::Pending;
+        for (int i = 1; i <= slave_count_; ++i) {
+            if (active_mask_[i] && (!fb[i].valid || (!fixed_csp_mask_[i] && fb[i].mode_display != 8))) {
+                return CspPdoState::Pending;
             }
-            bool all_csp = true;
-            for (int i = 1; i <= slave_count_; ++i) {
-                if (active_mask_[i] && !fixed_csp_mask_[i] && fb[i].mode_display != 8) {
-                    all_csp = false;
-                    break;
-                }
-            }
-            if (all_csp) break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        return CspPdoState::Confirmed;
+    }, [] { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }, error);
+    if (!csp_ready) {
+        shutdown_operational();
+        return false;
     }
 
     // 8. Auto-clear any pre-existing fault bit across active axes
-    std::vector<PdoAxisFeedback> fb_snap;
-    BusDiagnostics diag_snap;
-    snapshot_feedback(fb_snap, diag_snap);
-
     bool any_fault = false;
     for (int i = 1; i <= slave_count_; ++i) {
-        if (active_mask_[i] && (fb_snap[i].status_word & SW_FAULT_BIT)) {
+        if (active_mask_[i] && (fb[i].status_word & SW_FAULT_BIT)) {
             any_fault = true;
             std::cout << "[SOEM] 检测到从站 " << i << " 存在历史故障 (SW=0x"
-                      << std::hex << fb_snap[i].status_word
-                      << ", Err=0x" << fb_snap[i].error_code << std::dec << ")，正在自动复位 ...\n";
+                      << std::hex << fb[i].status_word
+                      << ", Err=0x" << fb[i].error_code << std::dec << ")，正在自动复位 ...\n";
         }
     }
     if (any_fault) {
@@ -1022,7 +1015,8 @@ PdoCycleResult SoemBus::execute_one_cycle(const std::vector<PdoAxisCmd>& cmds,
                 fb.torque_sensor_mv = static_cast<std::int16_t>(
                     static_cast<std::uint32_t>(fb.torque_sensor_raw) >> 16);
             }
-            fb.mode_display = (l.mode_disp >= 0) ? static_cast<std::int8_t>(in_ptr[l.mode_disp]) : sdo_modes_[i];
+            fb.mode_display = l.mode_disp >= 0 ? static_cast<std::int8_t>(in_ptr[l.mode_disp])
+                                               : sdo_modes_[i].load(std::memory_order_relaxed);
             prev_fb[i] = fb;
         }
     }

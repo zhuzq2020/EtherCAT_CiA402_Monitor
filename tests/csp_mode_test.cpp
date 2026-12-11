@@ -49,6 +49,26 @@ int main() {
         check(!confirm_csp_mode(read, [] { return false; }, error) && reads == 0,
               "communication loss aborts confirmation");
 
+        int checks = 0, waits = 0;
+        auto wait = [&] { ++waits; };
+        check(confirm_csp_pdo_feedback([&] {
+            return ++checks == 3 ? CspPdoState::Confirmed : CspPdoState::Pending;
+        }, wait, error) && checks == 3 && waits == 2 && error.empty(),
+              "foreground startup waits for confirmed PDO feedback");
+
+        checks = waits = 0;
+        check(!confirm_csp_pdo_feedback([&] {
+            ++checks;
+            return CspPdoState::Pending;
+        }, wait, error) && checks == 250 && waits == 249 && error.find("超时") != std::string::npos,
+              "unconfirmed PDO feedback stops foreground startup after the bounded window");
+
+        waits = 0;
+        check(!confirm_csp_pdo_feedback([] {
+            return CspPdoState::CommunicationFault;
+        }, wait, error) && waits == 0 && error.find("PDO 通信异常") != std::string::npos,
+              "communication fault aborts foreground startup immediately");
+
         std::cout << "PRE-OP request, OP mode activation, and continued PDO exchange checks passed\n";
         return 0;
     } catch (const std::exception& e) {

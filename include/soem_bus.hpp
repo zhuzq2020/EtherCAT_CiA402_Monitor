@@ -7,6 +7,7 @@ extern "C" {
 #include <soem/soem.h>
 }
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -199,6 +200,8 @@ public:
     const std::vector<PdoAxisLayout>& layouts() const noexcept { return layouts_; }
 
 private:
+    static constexpr int kMaxSlaves = 64;
+
     bool discover_side_mapping(int slave, std::uint16_t assignment, bool output, PdoAxisLayout& layout,
                                std::string* detail = nullptr);
     void start_pdo_thread();
@@ -219,7 +222,8 @@ private:
 
     std::vector<bool> active_mask_;       // 1-based [1..slave_count_]
     std::vector<bool> fixed_csp_mask_;    // 1-based [1..slave_count_]
-    std::vector<std::int8_t> sdo_modes_;  // 1-based [1..slave_count_]
+    // Written by the startup owner after SDO confirmation and read by PDO.
+    std::array<std::atomic<std::int8_t>, kMaxSlaves + 1> sdo_modes_{};
     std::vector<PdoAxisLayout> layouts_;  // 1-based [1..slave_count_]
 
     // Cyclic PDO worker thread
